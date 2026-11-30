@@ -1,20 +1,16 @@
 import { z } from 'zod';
 
-export const HARNESS_IDS = ['codex', 'opencode', 'antigravity', 'hermes'] as const;
-export const ALL_DISCOVERY_HARNESS_IDS = [
-  'codex',
-  'opencode',
-  'antigravity',
-  'hermes',
-  'claude',
-  'gemini',
-  'agents',
-] as const;
+import type { ResolvedHarness } from './harnesses/descriptor.js';
 
-export type HarnessId = (typeof HARNESS_IDS)[number];
-export type DiscoverySourceId = (typeof ALL_DISCOVERY_HARNESS_IDS)[number];
+/**
+ * Harness ids are open-ended: built-ins come from the descriptor catalog and users can add more
+ * via `~/.harness-hub/harnesses/*.yaml`. Use `HostPaths.harnessIds` for the set known on a host.
+ */
+export type HarnessId = string;
+/** Skill discovery source: a harness id, or a non-harness pool such as `agents` / `gemini`. */
+export type DiscoverySourceId = string;
 
-export const HarnessIdSchema = z.enum(HARNESS_IDS);
+export const HarnessIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]*$/);
 
 export const SkillLocationSchema = z.object({
   source: z.string(),
@@ -101,6 +97,9 @@ export const McpServerItemSchema = z.object({
   discoveredIn: z.array(z.string()).default([]),
   defaultEnabledTools: z.array(z.string()).optional(),
   defaultDisabledTools: z.array(z.string()).optional(),
+  /** Harness whose on-disk filter produced defaultEnabledTools / defaultDisabledTools. */
+  defaultEnabledToolsFrom: z.string().optional(),
+  defaultDisabledToolsFrom: z.string().optional(),
   harnessOverrides: z.record(z.string(), McpHarnessOverrideSchema).optional(),
 });
 export type McpServerItem = z.infer<typeof McpServerItemSchema>;
@@ -147,6 +146,10 @@ export interface HostPaths {
   backupsDir: string;
   canonicalSkillsDir: string;
   skillScanDirs: Array<{ source: DiscoverySourceId; dir: string }>;
+  /** Harness ids known on this host, in catalog order. */
+  harnessIds: HarnessId[];
+  /** Descriptor + resolved paths for every known harness, in catalog order. */
+  harnessList: ResolvedHarness[];
   harnesses: Record<
     HarnessId,
     {
@@ -154,6 +157,8 @@ export interface HostPaths {
       configPath: string;
     }
   >;
+  /** Invalid user descriptor files (reported in the UI, never fatal). */
+  harnessCatalogErrors: Array<{ file: string; error: string }>;
 }
 
 export type SyncActionKind =

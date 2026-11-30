@@ -239,9 +239,9 @@ describe('HarnessHub Core: Discovery, Deduplication, Secrets & Adapters', () => 
     const backupIds: string[] = [];
     for (const h of ['codex', 'opencode', 'antigravity', 'hermes'] as const) {
       const desired = buildDesiredStateForHarness(reloaded, h, { includeGateway: false });
-      const plan = await adapters[h].planSync(desired);
+      const plan = await adapters[h]!.planSync(desired);
       expect(plan.hasChanges).toBe(true);
-      const res = await adapters[h].applySync(plan, paths.backupsDir);
+      const res = await adapters[h]!.applySync(plan, paths.backupsDir);
       expect(res.errors).toEqual([]);
       if (res.backupId) backupIds.push(res.backupId);
     }
@@ -263,10 +263,10 @@ describe('HarnessHub Core: Discovery, Deduplication, Secrets & Adapters', () => 
     // Now toggle OFF ego-browser + workspace on Codex and apply -> managed items removed, unmanaged preserved
     reloaded.allocations.skills['ego-browser']!.codex = false;
     reloaded.allocations.mcps['workspace']!.codex!.enabled = false;
-    const codexTurnOffPlan = await adapters.codex.planSync(
+    const codexTurnOffPlan = await adapters.codex!.planSync(
       buildDesiredStateForHarness(reloaded, 'codex', { includeGateway: false })
     );
-    await adapters.codex.applySync(codexTurnOffPlan, paths.backupsDir);
+    await adapters.codex!.applySync(codexTurnOffPlan, paths.backupsDir);
 
     await expect(fs.lstat(path.join(home, '.codex', 'skills', 'ego-browser'))).rejects.toThrow();
     const codexTomlAfterOff = await fs.readFile(path.join(home, '.codex', 'config.toml'), 'utf8');
@@ -587,14 +587,14 @@ describe('HarnessHub Core: Discovery, Deduplication, Secrets & Adapters', () => 
 
     // 2) Because X_LITELLM_API_KEY is NOT set, OpenCodeAdapter must preserve the working literal key
     const adapters = createAdapters(paths);
-    const openCodePlan = await adapters.opencode.planSync(
+    const openCodePlan = await adapters.opencode!.planSync(
       buildDesiredStateForHarness(registry, 'opencode', { includeGateway: false })
     );
     expect(openCodePlan.warnings.some((w) => w.includes('X_LITELLM_API_KEY'))).toBe(true);
     expect(openCodePlan.warnings.some((w) => w.includes('Preserved existing on-disk credentials'))).toBe(
       true
     );
-    await adapters.opencode.applySync(openCodePlan, paths.backupsDir);
+    await adapters.opencode!.applySync(openCodePlan, paths.backupsDir);
     const openCodeAfter = JSON.parse(
       await fs.readFile(path.join(home, '.config', 'opencode', 'opencode.json'), 'utf8')
     );
@@ -614,20 +614,20 @@ describe('HarnessHub Core: Discovery, Deduplication, Secrets & Adapters', () => 
       registry.allocations.mcps.litellm!.codex = { enabled: true, mode: 'direct' };
       registry.allocations.mcps.litellm!.opencode = { enabled: true, mode: 'direct' };
 
-      const codexPlan = await adapters.codex.planSync(
+      const codexPlan = await adapters.codex!.planSync(
         buildDesiredStateForHarness(registry, 'codex', { includeGateway: false })
       );
-      await adapters.codex.applySync(codexPlan, paths.backupsDir);
+      await adapters.codex!.applySync(codexPlan, paths.backupsDir);
       const codexToml = await fs.readFile(path.join(home, '.codex', 'config.toml'), 'utf8');
       expect(codexToml).toContain('bearer_token_env_var = "HARNESS_TEST_BEARER"');
       expect(codexToml).toContain('x-litellm-api-key = "HARNESS_TEST_LITELLM_KEY"');
       expect(codexToml).toContain('[mcp_servers.litellm.env_http_headers]');
       expect(codexToml).not.toContain('${HARNESS_TEST_LITELLM_KEY}');
 
-      const ocPlan2 = await adapters.opencode.planSync(
+      const ocPlan2 = await adapters.opencode!.planSync(
         buildDesiredStateForHarness(registry, 'opencode', { includeGateway: false })
       );
-      await adapters.opencode.applySync(ocPlan2, paths.backupsDir);
+      await adapters.opencode!.applySync(ocPlan2, paths.backupsDir);
       const ocJson2 = JSON.parse(
         await fs.readFile(path.join(home, '.config', 'opencode', 'opencode.json'), 'utf8')
       );

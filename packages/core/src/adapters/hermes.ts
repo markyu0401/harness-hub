@@ -1,14 +1,17 @@
-import YAML from 'yaml';
-import { BaseHarnessAdapter, type ConfigPlanOutput } from './base-adapter.js';
+import { sanitizeRecordForStorage } from '../secrets.js';
 import {
-  computeMcpConfigActions,
-  deepEqualMcpEntry,
-  resolveEffectiveMcp,
-} from './mcp-config-helper.js';
-import type { DesiredMcpEntry, HarnessDesiredState } from './types.js';
+  asStringArray,
+  asStringRecord,
+  inferAuthType,
+  type DialectContext,
+  type McpDialectImpl,
+  type RawDiscoveredMcp,
+} from './dialect.js';
+import { resolveEffectiveMcp, resolveToolFilter } from './mcp-config-helper.js';
+import type { DesiredMcpEntry } from './types.js';
 
-function buildHermesEntry(entry: DesiredMcpEntry): Record<string, unknown> {
-  const item = resolveEffectiveMcp(entry.item, 'hermes');
+function buildHermesEntry(entry: DesiredMcpEntry, ctx: DialectContext): Record<string, unknown> {
+  const item = resolveEffectiveMcp(entry.item, ctx.harnessId);
   const { allocation } = entry;
   const out: Record<string, unknown> = {};
 
@@ -27,8 +30,7 @@ function buildHermesEntry(entry: DesiredMcpEntry): Record<string, unknown> {
 
   out.enabled = true;
 
-  const enabledTools = allocation.enabledTools ?? item.defaultEnabledTools;
-  const disabledTools = allocation.disabledTools ?? item.defaultDisabledTools;
+  const { enabledTools, disabledTools } = resolveToolFilter(item, allocation, ctx.harnessId);
   if ((enabledTools && enabledTools.length > 0) || (disabledTools && disabledTools.length > 0)) {
     const tools: Record<string, unknown> = {};
     if (enabledTools && enabledTools.length > 0) tools.include = enabledTools;
@@ -39,79 +41,41 @@ function buildHermesEntry(entry: DesiredMcpEntry): Record<string, unknown> {
   return out;
 }
 
-export class HermesAdapter extends BaseHarnessAdapter {
-  readonly id = 'hermes' as const;
-  readonly displayName = 'Hermes';
+function readHermesEntry(
+  id: string,
+  obj: Record<string, unknown>,
+  ctx: DialectContext
+): RawDiscoveredMcp | null {
+  const url = typeof obj.url === 'string' ? obj.url : undefined;
+  const command = typeof obj.command === 'string' ? obj.command : undefined;
+  if (!url && !command) return null;
 
-  protected parseConfiguredMcpKeys(configText: string): string[] {
-    try {
-      const parsed = YAML.parse(configText) as Record<string, unknown>;
-      const servers = parsed?.mcp_servers;
-      if (!servers || typeof servers !== 'object') return [];
-      return Object.keys(servers as Record<string, unknown>).sort();
-    } catch {
-      return [];
-    }
-  }
+  const headers = sanitizeRecordForStorage(asStringRecord(obj.headers));
+  const env = sanitizeRecordForStorage(asStringRecord(obj.env));
+  const toolsObj =
+    obj.tools && typeof obj.tools === 'object' ? (obj.tools as Record<string, unknown>) : undefined;
+  const transport = url ? (obj.transport === 'sse' ? 'sse' : 'http') : 'stdio';
 
-  protected planConfigUpdate(
-    currentConfigText: string | undefined,
-    desired: HarnessDesiredState,
-    managedMcpKeys: string[],
-    availableEnvVars?: Set<string>
-  ): ConfigPlanOutput {
-    const beforeText = currentConfigText ?? '';
-    const doc = YAML.parseDocument(beforeText || '{}\n');
-    const plain = (doc.toJS() as Record<string, unknown>) ?? {};
-    const existingServers: Record<string, unknown> =
-      plain.mcp_servers && typeof plain.mcp_servers === 'object'
-        ? (plain.mcp_servers as Record<string, unknown>)
-        : {};
-
-    const currentKeys = Object.keys(existingServers);
-    const comp = computeMcpConfigActions<Record<string, unknown>>({
-      configPath: this.configPath,
-      currentKeys,
-      desired,
-      managedMcpKeys,
-      buildEntry: buildHermesEntry,
-      buildGatewayEntry: (gw) => ({
-        url: gw.url,
-        enabled: true,
-      }),
-      explicitlyDisabledIds: desired.disabledMcpIds,
-      existingEntries: existingServers,
-      availableEnvVars,
-      isSameEntry: (key, nextEntry) => deepEqualMcpEntry(existingServers[key], nextEntry),
-    });
-
-    if (comp.actions.length === 0) {
-      return {
-        changed: false,
-        actions: [],
-        beforeText,
-        afterText: beforeText,
-        nextManagedMcpKeys: comp.nextManagedMcpKeys,
-        warnings: comp.warnings,
-      };
-    }
-
-    for (const [id, entry] of comp.desiredEntries) {
-      doc.setIn(['mcp_servers', id], entry);
-    }
-    for (const key of comp.removeKeys) {
-      doc.deleteIn(['mcp_servers', key]);
-    }
-
-    const afterText = doc.toString();
-
-    return {
-      changed: true,
-      actions: comp.actions,
-      beforeText,
-      afterText,
-      nextManagedMcpKeys: comp.nextManagedMcpKeys,
-      warnings: comp.warnings,
-    };
-  }
+  return {
+    id,
+    harness: ctx.harnessId,
+    transport,
+    command,
+    args: asStringArray(obj.args),
+    url,
+    headers,
+    env,
+    timeoutSec: typeof obj.timeout === 'number' ? obj.timeout : undefined,
+    authType: inferAuthType(obj.auth, headers),
+    enabled: obj.enabled !== false,
+    enabledTools: toolsObj ? asStringArray(toolsObj.include) : undefined,
+    disabledTools: toolsObj ? asStringArray(toolsObj.exclude) : undefined,
+  };
 }
+
+/** Hermes `config.yaml` `mcp_servers` dialect (OAuth auth, timeout, tools include/exclude). */
+export const hermesDialect: McpDialectImpl = {
+  buildEntry: buildHermesEntry,
+  buildGatewayEntry: (url) => ({ url, enabled: true }),
+  readEntry: readHermesEntry,
+};

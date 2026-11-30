@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { readManifest, writeManifest } from '../adapters/manifest.js';
-import { HARNESS_IDS, type HarnessId, type HostPaths, type RegistryFile } from '../types.js';
+import type { HarnessId, HostPaths, RegistryFile } from '../types.js';
 
 export type OrganizeActionKind =
   | 'dedup_physical'
@@ -133,8 +133,8 @@ export async function planLibraryOrganization(
 
   // Load manifests for the 4 managed harnesses to detect unmanaged symlinks
   const harnessManifests = new Map<HarnessId, Set<string>>();
-  for (const h of HARNESS_IDS) {
-    const manifest = await readManifest(paths.harnesses[h].skillsDir);
+  for (const h of paths.harnessIds) {
+    const manifest = await readManifest(paths.harnesses[h]!.skillsDir);
     harnessManifests.set(h, new Set(manifest.managedSkills));
   }
 
@@ -210,10 +210,10 @@ export async function planLibraryOrganization(
       }
 
       // Check if this symlink in a managed harness dir is not yet adopted in manifest
-      if ((HARNESS_IDS as readonly string[]).includes(loc.source)) {
+      if (paths.harnessIds.includes(loc.source)) {
         const h = loc.source as HarnessId;
         const managedSet = harnessManifests.get(h);
-        const expectedTopLevel = path.join(paths.harnesses[h].skillsDir, skill.id);
+        const expectedTopLevel = path.join(paths.harnesses[h]!.skillsDir, skill.id);
         if (loc.path === expectedTopLevel && managedSet && !managedSet.has(skill.id)) {
           actions.push({
             kind: 'adopt_symlink',
@@ -294,9 +294,9 @@ export async function applyLibraryOrganization(
           originalPath: action.path,
           archivePath: dest,
         });
-        if ((HARNESS_IDS as readonly string[]).includes(action.source)) {
+        if (paths.harnessIds.includes(action.source)) {
           const h = action.source as HarnessId;
-          if (action.path === path.join(paths.harnesses[h].skillsDir, action.skillId)) {
+          if (action.path === path.join(paths.harnesses[h]!.skillsDir, action.skillId)) {
             const set = adoptByHarness.get(h) ?? new Set<string>();
             set.add(action.skillId);
             adoptByHarness.set(h, set);
@@ -323,7 +323,7 @@ export async function applyLibraryOrganization(
         });
         appliedCount++;
       } else if (action.kind === 'adopt_symlink') {
-        if ((HARNESS_IDS as readonly string[]).includes(action.source)) {
+        if (paths.harnessIds.includes(action.source)) {
           const h = action.source as HarnessId;
           const set = adoptByHarness.get(h) ?? new Set<string>();
           set.add(action.skillId);
@@ -339,7 +339,7 @@ export async function applyLibraryOrganization(
   }
 
   for (const [harnessId, newIds] of adoptByHarness) {
-    const skillsDir = paths.harnesses[harnessId].skillsDir;
+    const skillsDir = paths.harnesses[harnessId]!.skillsDir;
     const manifest = await readManifest(skillsDir);
     await writeManifest(skillsDir, {
       ...manifest,

@@ -1,13 +1,19 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { ApplyResult, HarnessId, SyncAction, SyncPlan, VerificationResult } from '../types.js';
+import type { HarnessDescriptor, ResolvedHarness } from '../harnesses/descriptor.js';
+import { expandHome } from '../harnesses/loader.js';
+import type { ApplyResult, SyncAction, SyncPlan, VerificationResult } from '../types.js';
 import { verifyHarnessStatic } from '../verifier/verify.js';
+import { parseMcpConfig } from './config-format.js';
+import type { DialectContext, McpDialectImpl } from './dialect.js';
+import { getDialect } from './dialects.js';
 import {
   createBackupSnapshot,
   getManifestPath,
   readManifest,
   writeManifest,
 } from './manifest.js';
+import { computeMcpConfigActions, deepEqualMcpEntry } from './mcp-config-helper.js';
 import { applySkillSymlinks, planSkillSymlinks, type SymlinkOperation } from './symlink-sync.js';
 import type {
   HarnessAdapter,
@@ -32,41 +38,82 @@ export interface ExtendedSyncPlan extends SyncPlan {
     nextManagedMcpKeys: string[];
     configChanged: boolean;
     nextConfigText: string;
+    /** Inputs needed to re-plan the config against a newer on-disk file at apply time. */
+    desired: HarnessDesiredState;
+    managedMcpKeys: string[];
+    configBeforeText: string;
   };
 }
 
-export abstract class BaseHarnessAdapter implements HarnessAdapter {
-  abstract readonly id: HarnessId;
-  abstract readonly displayName: string;
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isEmptyContainer(val: unknown): boolean {
+  return (Array.isArray(val) && val.length === 0) || (isPlainObject(val) && Object.keys(val).length === 0);
+}
+
+function withoutEmptyContainers(val: unknown): unknown {
+  if (!isPlainObject(val)) return val;
+  return Object.fromEntries(Object.entries(val).filter(([, v]) => !isEmptyContainer(v)));
+}
+
+/**
+ * Generic harness adapter driven entirely by a HarnessDescriptor: symlinked skills directory,
+ * MCP servers at `descriptor.mcp.keyPath` inside a json/toml/yaml file, entries spelled in the
+ * descriptor's dialect. Every write is derived from an inspectable SyncPlan and backed up first.
+ */
+export class DescriptorHarnessAdapter implements HarnessAdapter {
+  readonly id: string;
+  readonly displayName: string;
+  readonly skillsDir: string;
+  readonly configPath: string;
+  readonly descriptor: HarnessDescriptor;
+  private readonly dialect: McpDialectImpl;
+  private readonly ctx: DialectContext;
 
   constructor(
-    public readonly skillsDir: string,
-    public readonly configPath: string
-  ) {}
-
-  protected abstract parseConfiguredMcpKeys(configText: string): string[];
-  protected abstract planConfigUpdate(
-    currentConfigText: string | undefined,
-    desired: HarnessDesiredState,
-    managedMcpKeys: string[],
-    availableEnvVars?: Set<string>
-  ): ConfigPlanOutput;
+    resolved: ResolvedHarness,
+    private readonly homeDir: string
+  ) {
+    this.descriptor = resolved.descriptor;
+    this.id = resolved.descriptor.id;
+    this.displayName = resolved.descriptor.displayName;
+    this.skillsDir = resolved.skillsDir;
+    this.configPath = resolved.configPath;
+    this.dialect = getDialect(resolved.descriptor.mcp.dialect);
+    this.ctx = { harnessId: this.id, descriptor: resolved.descriptor };
+  }
 
   async detect(): Promise<HarnessDetectionResult> {
-    const [skillsDirExists, configExists] = await Promise.all([
+    const [skillsDirExists, configExists, markerExists, binFound] = await Promise.all([
       pathExists(this.skillsDir),
       pathExists(this.configPath),
+      anyPathExists(this.descriptor.detect.paths.map((p) => expandHome(p, this.homeDir))),
+      anyBinOnPath(this.descriptor.detect.bins),
     ]);
-    const parentExists = await pathExists(path.dirname(this.configPath));
     return {
       harnessId: this.id,
       displayName: this.displayName,
-      installed: skillsDirExists || configExists || parentExists,
+      installed: skillsDirExists || configExists || markerExists || binFound,
       skillsDir: this.skillsDir,
       skillsDirExists,
       configPath: this.configPath,
       configExists,
     };
+  }
+
+  /** Server ids configured on disk, in this harness's dialect. */
+  parseConfiguredMcpKeys(configText: string): string[] {
+    try {
+      const doc = parseMcpConfig(this.descriptor.mcp.format, this.descriptor.mcp.keyPath, configText);
+      const ignore = new Set(this.dialect.ignoreKeys ?? []);
+      return Object.keys(doc.servers())
+        .filter((k) => !ignore.has(k))
+        .sort();
+    } catch {
+      return [];
+    }
   }
 
   async readCurrentState(): Promise<HarnessCurrentState> {
@@ -99,17 +146,88 @@ export abstract class BaseHarnessAdapter implements HarnessAdapter {
     };
   }
 
+  planConfigUpdate(
+    currentConfigText: string | undefined,
+    desired: HarnessDesiredState,
+    managedMcpKeys: string[],
+    availableEnvVars?: Set<string>
+  ): ConfigPlanOutput {
+    const beforeText = currentConfigText ?? '';
+    const { format, keyPath } = this.descriptor.mcp;
+    const doc = parseMcpConfig(format, keyPath, beforeText);
+    const existing = doc.servers();
+    const ignore = new Set(this.dialect.ignoreKeys ?? []);
+    const currentKeys = Object.keys(existing).filter((k) => !ignore.has(k));
+
+    // Dialects that declare owned keys keep any harness-added fields on disk untouched.
+    const owned = this.dialect.ownedKeys ? new Set(this.dialect.ownedKeys(this.ctx)) : undefined;
+    const keepUnknown = (id: string, built: Record<string, unknown>): Record<string, unknown> => {
+      if (!owned) return built;
+      const prev = existing[id];
+      if (!isPlainObject(prev)) return built;
+      const extra = Object.fromEntries(Object.entries(prev).filter(([k]) => !owned.has(k)));
+      return { ...built, ...extra };
+    };
+
+    const comp = computeMcpConfigActions<Record<string, unknown>>({
+      configPath: this.configPath,
+      currentKeys,
+      desired,
+      managedMcpKeys,
+      buildEntry: (e) => keepUnknown(e.id, this.dialect.buildEntry(e, this.ctx)),
+      buildGatewayEntry: (gw) => keepUnknown(gw.id, this.dialect.buildGatewayEntry(gw.url, this.ctx)),
+      explicitlyDisabledIds: desired.disabledMcpIds,
+      existingEntries: existing,
+      availableEnvVars,
+      traits: {
+        dialect: this.descriptor.mcp.dialect,
+        headerEnvExpansion: this.descriptor.mcp.headerEnvExpansion,
+        displayName: this.displayName,
+      },
+      isSameEntry: (key, nextEntry) =>
+        owned
+          ? deepEqualMcpEntry(withoutEmptyContainers(existing[key]), withoutEmptyContainers(nextEntry))
+          : deepEqualMcpEntry(existing[key], nextEntry),
+    });
+
+    if (comp.actions.length === 0) {
+      return {
+        changed: false,
+        actions: [],
+        beforeText,
+        afterText: beforeText,
+        nextManagedMcpKeys: comp.nextManagedMcpKeys,
+        warnings: comp.warnings,
+      };
+    }
+
+    // For dialects that tolerate harness-added fields, rewrite only entries that actually changed so
+    // unrelated entries keep their exact on-disk spelling (e.g. Claude's `"args": []`).
+    const upserts = owned
+      ? new Map(
+          Array.from(comp.desiredEntries).filter(
+            ([id, entry]) =>
+              !currentKeys.includes(id) ||
+              !deepEqualMcpEntry(withoutEmptyContainers(existing[id]), withoutEmptyContainers(entry))
+          )
+        )
+      : comp.desiredEntries;
+
+    return {
+      changed: true,
+      actions: comp.actions,
+      beforeText,
+      afterText: doc.render(upserts, comp.removeKeys),
+      nextManagedMcpKeys: comp.nextManagedMcpKeys,
+      warnings: comp.warnings,
+    };
+  }
+
   async planSync(desired: HarnessDesiredState): Promise<ExtendedSyncPlan> {
     const manifest = await readManifest(this.skillsDir);
     const symlinkPlan = await planSkillSymlinks(this.skillsDir, desired.skills, manifest);
 
-    let currentConfigText: string | undefined;
-    try {
-      currentConfigText = await fs.readFile(this.configPath, 'utf8');
-    } catch {
-      currentConfigText = undefined;
-    }
-
+    const currentConfigText = await readIfExists(this.configPath);
     const availableEnvVars = await this.collectAvailableEnvVars();
     const configPlan = this.planConfigUpdate(
       currentConfigText,
@@ -138,6 +256,9 @@ export abstract class BaseHarnessAdapter implements HarnessAdapter {
         nextManagedMcpKeys: configPlan.nextManagedMcpKeys,
         configChanged: configPlan.changed,
         nextConfigText: configPlan.afterText,
+        desired,
+        managedMcpKeys: manifest.managedMcpKeys,
+        configBeforeText: configPlan.beforeText,
       },
     };
   }
@@ -178,13 +299,31 @@ export abstract class BaseHarnessAdapter implements HarnessAdapter {
     appliedCount += symlinkResult.applied;
     errors.push(...symlinkResult.errors);
 
+    let nextManagedMcpKeys = internal.nextManagedMcpKeys;
     if (internal.configChanged) {
       try {
-        await fs.mkdir(path.dirname(this.configPath), { recursive: true });
-        const tmpPath = `${this.configPath}.tmp-${process.pid}-${Date.now()}`;
-        await fs.writeFile(tmpPath, internal.nextConfigText, 'utf8');
-        await fs.rename(tmpPath, this.configPath);
-        appliedCount++;
+        // Harnesses such as Claude Code rewrite their own config while running. If the file moved
+        // since the plan was made, re-apply the same desired state on top of the fresh contents
+        // instead of overwriting the harness's newer writes with a stale snapshot.
+        let nextText = internal.nextConfigText;
+        const freshText = (await readIfExists(this.configPath)) ?? '';
+        if (freshText !== internal.configBeforeText) {
+          const replanned = this.planConfigUpdate(
+            freshText,
+            internal.desired,
+            internal.managedMcpKeys,
+            await this.collectAvailableEnvVars()
+          );
+          nextText = replanned.afterText;
+          nextManagedMcpKeys = replanned.nextManagedMcpKeys;
+        }
+        if (nextText !== freshText) {
+          await fs.mkdir(path.dirname(this.configPath), { recursive: true });
+          const tmpPath = `${this.configPath}.tmp-${process.pid}-${Date.now()}`;
+          await fs.writeFile(tmpPath, nextText, 'utf8');
+          await fs.rename(tmpPath, this.configPath);
+          appliedCount++;
+        }
       } catch (err) {
         errors.push(
           `Failed writing config ${this.configPath}: ${err instanceof Error ? err.message : String(err)}`
@@ -195,7 +334,7 @@ export abstract class BaseHarnessAdapter implements HarnessAdapter {
     await writeManifest(this.skillsDir, {
       version: 1,
       managedSkills: internal.nextManagedSkills,
-      managedMcpKeys: internal.nextManagedMcpKeys,
+      managedMcpKeys: nextManagedMcpKeys,
       updatedAt: new Date().toISOString(),
     });
 
@@ -209,7 +348,10 @@ export abstract class BaseHarnessAdapter implements HarnessAdapter {
   }
 
   async verifyLive(): Promise<VerificationResult> {
-    return verifyHarnessStatic(this.id, this.displayName, this.skillsDir, this.configPath);
+    return verifyHarnessStatic(this.id, this.displayName, this.skillsDir, this.configPath, undefined, {
+      format: this.descriptor.mcp.format,
+      liveProbe: this.descriptor.liveProbe,
+    });
   }
 
   private async collectAvailableEnvVars(): Promise<Set<string>> {
@@ -217,23 +359,27 @@ export abstract class BaseHarnessAdapter implements HarnessAdapter {
     for (const [k, v] of Object.entries(process.env)) {
       if (v !== undefined) keys.add(k);
     }
-    if (this.id === 'hermes') {
-      try {
-        const envRaw = await fs.readFile(path.join(path.dirname(this.configPath), '.env'), 'utf8');
-        for (const line of envRaw.split('\n')) {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith('#')) continue;
-          const eq = trimmed.indexOf('=');
-          if (eq > 0) {
-            const varName = trimmed.slice(0, eq).replace(/^export\s+/, '').trim();
-            if (varName) keys.add(varName);
-          }
+    if (this.descriptor.envFile) {
+      const envRaw = await readIfExists(expandHome(this.descriptor.envFile, this.homeDir));
+      for (const line of (envRaw ?? '').split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eq = trimmed.indexOf('=');
+        if (eq > 0) {
+          const varName = trimmed.slice(0, eq).replace(/^export\s+/, '').trim();
+          if (varName) keys.add(varName);
         }
-      } catch {
-        // Optional ~/.hermes/.env may not exist
       }
     }
     return keys;
+  }
+}
+
+async function readIfExists(p: string): Promise<string | undefined> {
+  try {
+    return await fs.readFile(p, 'utf8');
+  } catch {
+    return undefined;
   }
 }
 
@@ -244,4 +390,20 @@ async function pathExists(p: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function anyPathExists(paths: string[]): Promise<boolean> {
+  const results = await Promise.all(paths.map(pathExists));
+  return results.some(Boolean);
+}
+
+async function anyBinOnPath(bins: string[]): Promise<boolean> {
+  if (bins.length === 0) return false;
+  const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  for (const bin of bins) {
+    for (const dir of dirs) {
+      if (await pathExists(path.join(dir, bin))) return true;
+    }
+  }
+  return false;
 }

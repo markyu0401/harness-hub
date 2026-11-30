@@ -1,8 +1,8 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import { parse as parseToml } from 'smol-toml';
-import YAML from 'yaml';
+import { validateConfigText, type ConfigFormat } from '../adapters/config-format.js';
 import {
   resolveHermesOAuthHeader,
   resolveRuntimeSecrets,
@@ -17,7 +17,7 @@ import type {
 } from '../types.js';
 
 async function checkConfigParseable(
-  harnessId: HarnessId,
+  format: ConfigFormat,
   configPath: string
 ): Promise<{ exists: boolean; valid: boolean; error?: string }> {
   let raw: string;
@@ -36,13 +36,7 @@ async function checkConfigParseable(
   }
 
   try {
-    if (harnessId === 'codex') {
-      parseToml(raw);
-    } else if (harnessId === 'hermes') {
-      YAML.parse(raw);
-    } else {
-      JSON.parse(raw);
-    }
+    validateConfigText(format, raw);
     return { exists: true, valid: true };
   } catch (err) {
     return {
@@ -385,18 +379,23 @@ export async function verifyHarnessStatic(
   displayName: string,
   skillsDir: string,
   configPath: string,
-  mcpItems?: McpServerItem[]
+  mcpItems?: McpServerItem[],
+  options: { format?: ConfigFormat; liveProbe?: 'codex-app-server' | 'claude-mcp-list' } = {}
 ): Promise<VerificationResult> {
   const [skillCheck, configCheck] = await Promise.all([
     checkSkillsHealth(skillsDir),
-    checkConfigParseable(harnessId, configPath),
+    checkConfigParseable(options.format ?? 'json', configPath),
   ]);
 
   const installed = skillCheck.exists || configCheck.exists;
   let mcpProbes: McpProbeResult[] = [];
   let loadedSkillNames: string[] | undefined;
 
-  if (harnessId === 'codex' && installed) {
+  if (options.liveProbe === 'claude-mcp-list' && installed) {
+    mcpProbes = await probeClaudeMcpList();
+  }
+
+  if (options.liveProbe === 'codex-app-server' && installed) {
     const codexProbe = await probeCodexAppServer();
     mcpProbes = codexProbe.mcpProbes;
     if (codexProbe.loadedSkillNames.length > 0) {
@@ -427,7 +426,7 @@ export async function verifyHarnessStatic(
   } else {
     parts.push(`${skillCheck.skillsHealthy}/${skillCheck.skillsChecked} skills valid`);
     if (loadedSkillNames !== undefined) {
-      parts.push(`${loadedSkillNames.length} loaded in Codex runtime`);
+      parts.push(`${loadedSkillNames.length} loaded in ${displayName} runtime`);
     }
     if (skillCheck.brokenSymlinks.length > 0) {
       parts.push(`${skillCheck.brokenSymlinks.length} broken symlinks`);
@@ -457,4 +456,45 @@ export async function verifyHarnessStatic(
     mcpProbes,
     summary: parts.join(' · '),
   };
+}
+
+/**
+ * Parse `claude mcp list` output lines such as
+ * `hindsight: node /path/mcp-server.js - ✔ Connected` into probe results.
+ */
+export function parseClaudeMcpList(output: string): McpProbeResult[] {
+  const probes: McpProbeResult[] = [];
+  for (const line of output.split('\n')) {
+    const m = /^(.+?): (.*) - (.+)$/.exec(line.trim());
+    if (!m) continue;
+    const [, id, , statusText] = m as unknown as [string, string, string, string];
+    const lower = statusText.toLowerCase();
+    const status: VerificationStatus = lower.includes('connected') && !lower.includes('failed')
+      ? 'healthy'
+      : lower.includes('auth')
+        ? 'auth_required'
+        : 'error';
+    probes.push({ id, status, message: `Claude Code: ${statusText.replace(/^[^A-Za-z]+/, '')}` });
+  }
+  return probes;
+}
+
+/** Ask the Claude Code CLI to health-check every MCP server it has configured. */
+export async function probeClaudeMcpList(timeoutMs = 60000): Promise<McpProbeResult[]> {
+  if (process.env.HARNESS_HUB_SKIP_CLAUDE_CLI === '1') return [];
+  const candidates = [
+    process.env.HARNESS_HUB_CLAUDE_BIN,
+    'claude',
+    path.join(os.homedir(), '.local', 'bin', 'claude'),
+  ].filter((c): c is string => Boolean(c));
+  for (const bin of candidates) {
+    const result = await new Promise<{ ok: boolean; stdout: string }>((resolve) => {
+      execFile(bin, ['mcp', 'list'], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+        const notFound = (err as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+        resolve({ ok: !notFound, stdout: String(stdout ?? '') });
+      });
+    });
+    if (result.ok) return parseClaudeMcpList(result.stdout);
+  }
+  return [];
 }

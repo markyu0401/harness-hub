@@ -1,14 +1,21 @@
-import { formatRecordForOpenCode, hasSecretBackedAuth } from '../secrets.js';
-import { BaseHarnessAdapter, type ConfigPlanOutput } from './base-adapter.js';
 import {
-  computeMcpConfigActions,
-  deepEqualMcpEntry,
-  resolveEffectiveMcp,
-} from './mcp-config-helper.js';
-import type { DesiredMcpEntry, HarnessDesiredState } from './types.js';
+  formatRecordForOpenCode,
+  hasSecretBackedAuth,
+  sanitizeRecordForStorage,
+} from '../secrets.js';
+import {
+  asStringArray,
+  asStringRecord,
+  inferAuthType,
+  type DialectContext,
+  type McpDialectImpl,
+  type RawDiscoveredMcp,
+} from './dialect.js';
+import { resolveEffectiveMcp } from './mcp-config-helper.js';
+import type { DesiredMcpEntry } from './types.js';
 
-function buildOpenCodeEntry(entry: DesiredMcpEntry): Record<string, unknown> {
-  const item = resolveEffectiveMcp(entry.item, 'opencode');
+function buildOpenCodeEntry(entry: DesiredMcpEntry, ctx: DialectContext): Record<string, unknown> {
+  const item = resolveEffectiveMcp(entry.item, ctx.harnessId);
   if (item.url) {
     const out: Record<string, unknown> = {
       type: 'remote',
@@ -35,85 +42,57 @@ function buildOpenCodeEntry(entry: DesiredMcpEntry): Record<string, unknown> {
   return out;
 }
 
-export class OpenCodeAdapter extends BaseHarnessAdapter {
-  readonly id = 'opencode' as const;
-  readonly displayName = 'OpenCode';
+function readOpenCodeEntry(
+  id: string,
+  entry: Record<string, unknown>,
+  ctx: DialectContext
+): RawDiscoveredMcp | null {
+  const url = typeof entry.url === 'string' ? entry.url : undefined;
+  const cmdArr = asStringArray(entry.command);
+  const command = cmdArr?.[0];
+  const args = cmdArr ? cmdArr.slice(1) : undefined;
+  if (!url && !command) return null;
 
-  protected parseConfiguredMcpKeys(configText: string): string[] {
-    try {
-      const parsed = JSON.parse(configText) as Record<string, unknown>;
-      const mcp = parsed.mcp;
-      if (!mcp || typeof mcp !== 'object') return [];
-      return Object.keys(mcp as Record<string, unknown>)
-        .filter((k) => k !== 'servers')
-        .sort();
-    } catch {
-      return [];
-    }
-  }
+  const headers = sanitizeRecordForStorage(asStringRecord(entry.headers));
+  const env = sanitizeRecordForStorage(asStringRecord(entry.environment));
+  const transport = entry.type === 'remote' || url ? 'http' : 'stdio';
 
-  protected planConfigUpdate(
-    currentConfigText: string | undefined,
-    desired: HarnessDesiredState,
-    managedMcpKeys: string[],
-    availableEnvVars?: Set<string>
-  ): ConfigPlanOutput {
-    const beforeText = currentConfigText ?? '';
-    const parsed: Record<string, unknown> = beforeText.trim()
-      ? (JSON.parse(beforeText) as Record<string, unknown>)
-      : {};
-
-    const existingMcp: Record<string, unknown> =
-      parsed.mcp && typeof parsed.mcp === 'object'
-        ? { ...(parsed.mcp as Record<string, unknown>) }
-        : {};
-
-    const currentKeys = Object.keys(existingMcp).filter((k) => k !== 'servers');
-    const comp = computeMcpConfigActions<Record<string, unknown>>({
-      configPath: this.configPath,
-      currentKeys,
-      desired,
-      managedMcpKeys,
-      buildEntry: buildOpenCodeEntry,
-      buildGatewayEntry: (gw) => ({
-        type: 'remote',
-        url: gw.url,
-        enabled: true,
-      }),
-      explicitlyDisabledIds: desired.disabledMcpIds,
-      existingEntries: existingMcp,
-      availableEnvVars,
-      isSameEntry: (key, nextEntry) => deepEqualMcpEntry(existingMcp[key], nextEntry),
-    });
-
-    if (comp.actions.length === 0) {
-      return {
-        changed: false,
-        actions: [],
-        beforeText,
-        afterText: beforeText,
-        nextManagedMcpKeys: comp.nextManagedMcpKeys,
-        warnings: comp.warnings,
-      };
-    }
-
-    for (const [id, entry] of comp.desiredEntries) {
-      existingMcp[id] = entry;
-    }
-    for (const key of comp.removeKeys) {
-      delete existingMcp[key];
-    }
-
-    parsed.mcp = existingMcp;
-    const afterText = JSON.stringify(parsed, null, 2) + '\n';
-
-    return {
-      changed: true,
-      actions: comp.actions,
-      beforeText,
-      afterText,
-      nextManagedMcpKeys: comp.nextManagedMcpKeys,
-      warnings: comp.warnings,
-    };
-  }
+  return {
+    id,
+    harness: ctx.harnessId,
+    transport,
+    command,
+    args: args && args.length > 0 ? args : undefined,
+    url,
+    headers,
+    env,
+    authType: inferAuthType(undefined, headers),
+    enabled: entry.enabled !== false,
+  };
 }
+
+/** OpenCode `opencode.json` `mcp` dialect (type local/remote, command array, `environment`). */
+export const opencodeDialect: McpDialectImpl = {
+  ignoreKeys: ['servers'],
+  buildEntry: buildOpenCodeEntry,
+  buildGatewayEntry: (url) => ({ type: 'remote', url, enabled: true }),
+  listEntries(servers) {
+    const out: Array<[string, Record<string, unknown>]> = [];
+    for (const [key, val] of Object.entries(servers)) {
+      if (!val || typeof val !== 'object') continue;
+      const obj = val as Record<string, unknown>;
+      // Handle occasional nested `mcp.servers.<name>` layout while supporting standard `mcp.<name>`
+      if (key === 'servers' && !obj.type && !obj.url && !obj.command) {
+        for (const [nestedId, nestedVal] of Object.entries(obj)) {
+          if (nestedVal && typeof nestedVal === 'object') {
+            out.push([nestedId, nestedVal as Record<string, unknown>]);
+          }
+        }
+        continue;
+      }
+      out.push([key, obj]);
+    }
+    return out;
+  },
+  readEntry: readOpenCodeEntry,
+};

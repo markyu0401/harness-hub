@@ -70,7 +70,8 @@ Also includes a full Light Theme and installable standalone Desktop App (PWA) mo
 | **OpenCode** | `~/.config/opencode/opencode.json`, `skills/` | ✅ Supported | ✅ Supported | ❌ Not yet |
 | **Hermes** | `~/.hermes/config.yaml`, `~/.hermes/skills` | ✅ Supported | ✅ Supported | ❌ Not yet |
 | **Antigravity** | `mcp_config.json`, `config/skills` | ✅ Supported | ✅ Supported | ❌ Not yet |
-| **Claude Code** *(M4)* | `~/.claude/`, `~/.claude/skills` | Planned | Planned | ⚠️ Client-dependent |
+| **Claude Code** | `~/.claude.json`, `~/.claude/skills` | ✅ Supported | ✅ Supported | ⚠️ Client-dependent |
+| **Any `mcpServers` harness** | YAML descriptor in `~/.harness-hub/harnesses/` | ✅ Supported | ✅ Supported | — |
 
 See [ADR-001](docs/adr/001-dual-channel-skill-distribution-and-mcp-compatibility.md) for the technical audit behind this matrix.
 
@@ -122,7 +123,7 @@ For detailed service commands, environment variables, and gateway usage, read th
 ## Project Status
 
 **M0–M3 + M4.1–M4.2 complete** (Core discovery & adapters, Allocation Matrix Web UI, MCP Gateway & Live Verifier, `launchd`/`systemd` daemonization, and Skill Library Organizer).  
-Remaining for `v0.1.0`: `Claude Code` & `Cursor` adapters ([#6](https://github.com/markyu0401/harness-hub/issues/6)). See [docs/ROADMAP.md](docs/ROADMAP.md).
+Claude Code is supported, and new harnesses can be added with a YAML descriptor (see [Setup Guide](docs/SETUP.md#adding-a-harness-without-code)). Remaining for `v0.1.0`: host-wide harness discovery and a `Cursor` descriptor ([#6](https://github.com/markyu0401/harness-hub/issues/6)). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
 

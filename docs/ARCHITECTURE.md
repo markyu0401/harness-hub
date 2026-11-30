@@ -60,12 +60,23 @@ Single source of truth storing:
 - `mcps`: transport (`stdio` | `http` | `sse`), URL/command, secret references (never raw secrets in plain UI logs), tool allow/deny lists.
 - `harnesses`: adapter type, paths, gateway profile name, last verified timestamp & status.
 
-### 2.3 Harness Adapter Engine (`packages/core/src/adapters`)
-Every harness implements a strict `HarnessAdapter` interface:
+### 2.3 Harness Adapter Engine (`packages/core/src/adapters`, `packages/core/src/harnesses`)
+Harnesses are **declarative descriptors**, not adapter classes. A descriptor (`HarnessDescriptor`) lists where
+the harness keeps skills, which file/format/key path holds its MCP servers, and which MCP entry *dialect* it
+speaks. One generic `DescriptorHarnessAdapter` drives every harness from its descriptor.
+
+- Built-in catalog: `packages/core/src/harnesses/builtin.ts` (Codex, OpenCode, Antigravity, Hermes, Claude Code).
+- User descriptors: `~/.harness-hub/harnesses/*.yaml` add new harnesses or override built-ins — no code needed.
+- Dialects (`adapters/{standard,codex,opencode,hermes}.ts`) translate between `McpServerItem` and on-disk entries
+  in both directions. `standard` is the common `mcpServers` shape (`urlKey` / `typeField` configurable) used by
+  Claude Code, Antigravity and most new harnesses; it preserves harness-added fields it does not own.
+- Config formats (`adapters/config-format.ts`): json / toml / yaml (YAML edits keep comments and layout).
+
+The resulting adapter implements the `HarnessAdapter` interface:
 
 ```ts
 export interface HarnessAdapter {
-  id: HarnessId; // 'codex' | 'opencode' | 'antigravity' | 'hermes' | 'claude'
+  id: HarnessId; // descriptor id, e.g. 'codex' | 'claude' | any user-defined id
   displayName: string;
   detect(): Promise<HarnessDetectionResult>;
   readCurrentState(): Promise<HarnessCurrentState>;
@@ -79,6 +90,8 @@ Key safety invariants for every adapter:
 1. **Scoped Ownership**: Track managed symlinks via a `.harness-hub-manifest.json` or marker prefix; never delete unmanaged user/builtin skills without explicit user action.
 2. **Format-Preserving Edits**: Use proper AST/object merging for TOML (`@iarna/toml` or `smol-toml`), JSON (`opencode.json`, `mcp_config.json`), and YAML (`~/.hermes/config.yaml`), always writing a timestamped backup first.
 3. **Dry-Run Planning**: Every `applySync` starts from an inspectable `SyncPlan` (created symlinks, removed symlinks, config keys changed).
+4. **Concurrent-Writer Safety**: If the config file changed between plan and apply (Claude Code rewrites `~/.claude.json` while running), the same desired state is re-applied on top of the fresh file instead of writing a stale snapshot.
+5. **No Decision, No Change**: A harness with no recorded allocation for an MCP leaves that entry on disk untouched.
 
 ### 2.4 Dual-Channel Skill Distribution (Hidden from End User)
 Because current builds of Codex, OpenCode, Hermes, and Antigravity do **not** implement `MCP 2026-07-28` (`skills/list`) — see [ADR-001](adr/001-dual-channel-skill-distribution-and-mcp-compatibility.md) — HarnessHub transparently combines two proven mechanisms:

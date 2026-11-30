@@ -6,10 +6,10 @@ import { RegistryFileSchema, type HostPaths, type RegistryFile } from './types.j
 export function createEmptyRegistry(paths?: HostPaths): RegistryFile {
   const harnesses: RegistryFile['harnesses'] = {};
   if (paths) {
-    for (const id of ['codex', 'opencode', 'antigravity', 'hermes'] as const) {
+    for (const id of paths.harnessIds) {
       harnesses[id] = {
-        skillsDir: paths.harnesses[id].skillsDir,
-        configPath: paths.harnesses[id].configPath,
+        skillsDir: paths.harnesses[id]!.skillsDir,
+        configPath: paths.harnesses[id]!.configPath,
         exposeSkillsMcp: true,
       };
     }

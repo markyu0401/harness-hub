@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type {
   ApplyResult,
   HarnessId,
@@ -61,10 +62,15 @@ export function buildDesiredStateForHarness(
   options?: { includeGateway?: boolean }
 ): HarnessDesiredState {
   const skills: Array<{ id: string; canonicalPath: string }> = [];
+  const harnessSkillsDir = registry.harnesses[harnessId]?.skillsDir;
   for (const skill of registry.skills) {
-    if (registry.allocations.skills[skill.id]?.[harnessId]) {
-      skills.push({ id: skill.id, canonicalPath: skill.canonicalPath });
+    if (!registry.allocations.skills[skill.id]?.[harnessId]) continue;
+    // The harness already ships its own real copy in a nested folder (Hermes categories, Claude
+    // plugin-synced skills): linking another copy at the top level would load the skill twice.
+    if (harnessSkillsDir && skill.locations.some((loc) => !loc.isSymlink && isNestedInside(harnessSkillsDir, loc.path))) {
+      continue;
     }
+    skills.push({ id: skill.id, canonicalPath: skill.canonicalPath });
   }
 
   const mcps: DesiredMcpEntry[] = [];
@@ -72,7 +78,12 @@ export function buildDesiredStateForHarness(
   let hasGatewayMcp = false;
   for (const item of registry.mcps) {
     const alloc = registry.allocations.mcps[item.id]?.[harnessId];
-    if (!alloc || !alloc.enabled) {
+    if (!alloc) {
+      // No decision recorded for this harness yet (e.g. a newly connected harness before its first
+      // scan): leave whatever is on disk alone instead of treating it as "disabled" and removing it.
+      continue;
+    }
+    if (!alloc.enabled) {
       disabledMcpIds.push(item.id);
       continue;
     }
@@ -100,4 +111,11 @@ export function buildDesiredStateForHarness(
     disabledMcpIds,
     gatewayEntry,
   };
+}
+
+/** True when `child` lives inside `parentDir` at least two levels deep (not a top-level entry). */
+function isNestedInside(parentDir: string, child: string): boolean {
+  const rel = path.relative(parentDir, child);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  return rel.split(path.sep).length >= 2;
 }

@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './paths.js';
+export * from './harnesses/index.js';
 export * from './secrets.js';
 export * from './settings.js';
 export * from './registry-store.js';
