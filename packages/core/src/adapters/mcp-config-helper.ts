@@ -4,6 +4,7 @@ import {
   hasOpReferences,
   recordHasInlineSecret,
 } from '../secrets.js';
+import type { McpDialect } from '../harnesses/descriptor.js';
 import type { HarnessId, McpServerItem, SyncAction } from '../types.js';
 import type { DesiredMcpEntry, HarnessDesiredState } from './types.js';
 
@@ -18,6 +19,31 @@ export function resolveEffectiveMcp(item: McpServerItem, harnessId: HarnessId): 
     url: override.url ?? (override.command ? undefined : item.url),
     headers: override.headers ?? item.headers,
     env: override.env ?? item.env,
+  };
+}
+
+/**
+ * Tool allow/deny lists for one harness. Item-level defaults were captured from whichever harness
+ * had a filter on disk; they only seed harnesses that did not already configure this server, so one
+ * harness's filter never leaks into another harness's existing entry.
+ */
+export function resolveToolFilter(
+  item: McpServerItem,
+  allocation: { enabledTools?: string[]; disabledTools?: string[] },
+  harnessId: HarnessId
+): { enabledTools?: string[]; disabledTools?: string[] } {
+  // Registries scanned before the *From fields existed keep the legacy "defaults everywhere" rule
+  // until the next scan records where each default came from.
+  const useDefault = (from: string | undefined, list: string[] | undefined) =>
+    list !== undefined &&
+    (from === undefined || from === harnessId || !item.discoveredIn.includes(harnessId));
+  return {
+    enabledTools:
+      allocation.enabledTools ??
+      (useDefault(item.defaultEnabledToolsFrom, item.defaultEnabledTools) ? item.defaultEnabledTools : undefined),
+    disabledTools:
+      allocation.disabledTools ??
+      (useDefault(item.defaultDisabledToolsFrom, item.defaultDisabledTools) ? item.defaultDisabledTools : undefined),
   };
 }
 
@@ -73,10 +99,18 @@ export function entryHasInlineSecret(entry: unknown): boolean {
 /**
  * Validate whether a Direct-mode MCP's secret references can be resolved by the target harness.
  */
+/** Harness capabilities that change how Direct-mode secrets can be written. */
+export interface HarnessSecretTraits {
+  dialect: McpDialect;
+  headerEnvExpansion: boolean;
+  displayName?: string;
+}
+
 export function inspectDirectMcpSecrets(
   item: McpServerItem,
   harnessId: HarnessId,
-  availableEnvVars: Set<string>
+  availableEnvVars: Set<string>,
+  traits: HarnessSecretTraits = { dialect: 'standard', headerEnvExpansion: true }
 ): { warnings: string[]; hasUnresolvableSecret: boolean } {
   const warnings: string[] = [];
   let hasUnresolvableSecret = false;
@@ -102,13 +136,13 @@ export function inspectDirectMcpSecrets(
     );
   }
 
-  if (harnessId === 'antigravity' && extractEnvVarReferences(item.headers).length > 0) {
+  if (!traits.headerEnvExpansion && extractEnvVarReferences(item.headers).length > 0) {
     warnings.push(
-      `Antigravity does not expand \${ENV_VAR} inside HTTP headers in Direct mode. Switch '${item.id}' to Hub Gateway.`
+      `${traits.displayName ?? harnessId} does not expand \${ENV_VAR} inside HTTP headers in Direct mode. Switch '${item.id}' to Hub Gateway.`
     );
   }
 
-  if (harnessId === 'codex' && item.headers) {
+  if (traits.dialect === 'codex' && item.headers) {
     for (const [headerName, rawVal] of Object.entries(item.headers)) {
       const hasEnv = extractEnvVarReferences({ [headerName]: rawVal }).length > 0;
       if (!hasEnv) continue;
@@ -139,6 +173,7 @@ export function computeMcpConfigActions<TConfigEntry>(options: {
   explicitlyDisabledIds?: string[];
   existingEntries?: Record<string, unknown>;
   availableEnvVars?: Set<string>;
+  traits?: HarnessSecretTraits;
 }): McpPlanComputation<TConfigEntry> {
   const availableEnvVars =
     options.availableEnvVars ?? new Set(Object.keys(process.env).filter((k) => process.env[k] !== undefined));
@@ -147,7 +182,12 @@ export function computeMcpConfigActions<TConfigEntry>(options: {
 
   for (const item of options.desired.mcps) {
     const effective = resolveEffectiveMcp(item.item, options.desired.harnessId);
-    const diag = inspectDirectMcpSecrets(effective, options.desired.harnessId, availableEnvVars);
+    const diag = inspectDirectMcpSecrets(
+      effective,
+      options.desired.harnessId,
+      availableEnvVars,
+      options.traits
+    );
     warnings.push(...diag.warnings);
 
     const existingRaw = options.existingEntries?.[item.id];

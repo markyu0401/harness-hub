@@ -1,11 +1,5 @@
 import { createEmptyRegistry } from '../registry-store.js';
-import {
-  HARNESS_IDS,
-  type HarnessId,
-  type HostPaths,
-  type McpHarnessAllocation,
-  type RegistryFile,
-} from '../types.js';
+import type { HarnessId, HostPaths, McpHarnessAllocation, RegistryFile } from '../types.js';
 import { scanMcps } from './mcp-scanner.js';
 import { scanSkills } from './skill-scanner.js';
 
@@ -17,13 +11,7 @@ export {
   slugifySkillName,
 } from './skill-scanner.js';
 export { analyzeSkillPortability } from './skill-lint.js';
-export { scanMcps } from './mcp-scanner.js';
-
-const HARNESS_SET = new Set<string>(HARNESS_IDS);
-
-function isHarnessId(val: string): val is HarnessId {
-  return HARNESS_SET.has(val);
-}
+export { scanHarnessMcps, scanMcps } from './mcp-scanner.js';
 
 /**
  * Non-destructive Import / Audit scan:
@@ -36,6 +24,8 @@ export async function discoverAndMergeRegistry(
   existing?: RegistryFile
 ): Promise<RegistryFile> {
   const base = existing ?? createEmptyRegistry(paths);
+  const harnessIds = paths.harnessIds;
+  const harnessSet = new Set<string>(harnessIds);
   const resolvedConflictMap: Record<string, string> = {};
   for (const c of base.conflicts) {
     if (c.resolvedPath) {
@@ -52,15 +42,12 @@ export async function discoverAndMergeRegistry(
   const skillAllocations: Record<string, Record<HarnessId, boolean>> = {};
   for (const skill of skillReport.skills) {
     const prev = base.allocations.skills[skill.id];
-    const presentIn = new Set(
-      skill.locations.map((loc) => loc.source).filter((s): s is HarnessId => isHarnessId(s))
-    );
-    skillAllocations[skill.id] = {
-      codex: prev?.codex ?? presentIn.has('codex'),
-      opencode: prev?.opencode ?? presentIn.has('opencode'),
-      antigravity: prev?.antigravity ?? presentIn.has('antigravity'),
-      hermes: prev?.hermes ?? presentIn.has('hermes'),
-    };
+    const presentIn = new Set(skill.locations.map((loc) => loc.source).filter((s) => harnessSet.has(s)));
+    const row: Record<HarnessId, boolean> = {};
+    for (const h of harnessIds) {
+      row[h] = prev?.[h] ?? presentIn.has(h);
+    }
+    skillAllocations[skill.id] = row;
   }
 
   // Merge MCP catalog (preserve manually registered MCPs not yet written to any harness)
@@ -85,8 +72,8 @@ export async function discoverAndMergeRegistry(
   for (const mcp of mergedMcps) {
     const prev = base.allocations.mcps[mcp.id];
     const scanned = mcpReport.allocations[mcp.id];
-    const row = {} as Record<HarnessId, McpHarnessAllocation>;
-    for (const h of HARNESS_IDS) {
+    const row: Record<HarnessId, McpHarnessAllocation> = {};
+    for (const h of harnessIds) {
       row[h] = prev?.[h] ??
         scanned?.[h] ?? {
           enabled: false,
@@ -97,10 +84,10 @@ export async function discoverAndMergeRegistry(
   }
 
   const harnesses: RegistryFile['harnesses'] = {};
-  for (const h of HARNESS_IDS) {
+  for (const h of harnessIds) {
     harnesses[h] = {
-      skillsDir: paths.harnesses[h].skillsDir,
-      configPath: paths.harnesses[h].configPath,
+      skillsDir: paths.harnesses[h]!.skillsDir,
+      configPath: paths.harnesses[h]!.configPath,
       gatewayUrl: `http://127.0.0.1:${base.gatewayPort}/mcp/${h}`,
       exposeSkillsMcp: base.harnesses[h]?.exposeSkillsMcp ?? true,
     };

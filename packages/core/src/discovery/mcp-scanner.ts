@@ -1,41 +1,12 @@
 import fs from 'node:fs/promises';
-import { parse as parseToml } from 'smol-toml';
-import YAML from 'yaml';
-import { sanitizeRecordForStorage } from '../secrets.js';
+import { parseMcpConfig } from '../adapters/config-format.js';
+import type { RawDiscoveredMcp } from '../adapters/dialect.js';
+import { getDialect } from '../adapters/dialects.js';
+import { deepEqualMcpEntry } from '../adapters/mcp-config-helper.js';
+import type { ResolvedHarness } from '../harnesses/descriptor.js';
 import type { HarnessId, HostPaths, McpHarnessAllocation, McpServerItem } from '../types.js';
 
 const IGNORED_BUILTIN_MCPS = new Set(['node_repl', 'harness-skills', 'harness-hub']);
-
-interface RawDiscoveredMcp {
-  id: string;
-  harness: HarnessId;
-  transport: 'stdio' | 'http' | 'sse';
-  command?: string;
-  args?: string[];
-  url?: string;
-  headers?: Record<string, string>;
-  env?: Record<string, string>;
-  envVars?: string[];
-  timeoutSec?: number;
-  authType: 'none' | 'oauth' | 'bearer' | 'header';
-  enabled: boolean;
-  enabledTools?: string[];
-  disabledTools?: string[];
-}
-
-function asStringArray(val: unknown): string[] | undefined {
-  if (!Array.isArray(val)) return undefined;
-  return val.filter((v): v is string => typeof v === 'string');
-}
-
-function asStringRecord(val: unknown): Record<string, string> | undefined {
-  if (!val || typeof val !== 'object' || Array.isArray(val)) return undefined;
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(val)) {
-    if (typeof v === 'string') out[k] = v;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
-}
 
 async function readIfExists(filePath: string): Promise<string | undefined> {
   try {
@@ -45,218 +16,26 @@ async function readIfExists(filePath: string): Promise<string | undefined> {
   }
 }
 
-function inferAuthType(
-  rawAuth: unknown,
-  headers?: Record<string, string>
-): 'none' | 'oauth' | 'bearer' | 'header' {
-  if (rawAuth === 'oauth') return 'oauth';
-  if (headers) {
-    const keys = Object.keys(headers).map((k) => k.toLowerCase());
-    if (keys.some((k) => k === 'authorization')) return 'bearer';
-    if (keys.length > 0) return 'header';
-  }
-  return 'none';
-}
-
-async function scanCodexMcps(configPath: string): Promise<RawDiscoveredMcp[]> {
-  const raw = await readIfExists(configPath);
+/** Read every MCP server configured for one harness, using its descriptor's format + dialect. */
+export async function scanHarnessMcps(harness: ResolvedHarness): Promise<RawDiscoveredMcp[]> {
+  const raw = await readIfExists(harness.configPath);
   if (!raw) return [];
+  const { descriptor } = harness;
+  const dialect = getDialect(descriptor.mcp.dialect);
+  const ctx = { harnessId: descriptor.id, descriptor };
   try {
-    const parsed = parseToml(raw) as Record<string, unknown>;
-    const servers = parsed.mcp_servers;
-    if (!servers || typeof servers !== 'object') return [];
-
-    const result: RawDiscoveredMcp[] = [];
-    for (const [id, entry] of Object.entries(servers as Record<string, unknown>)) {
-      if (IGNORED_BUILTIN_MCPS.has(id) || !entry || typeof entry !== 'object') continue;
-      const obj = entry as Record<string, unknown>;
-      const url = typeof obj.url === 'string' ? obj.url : undefined;
-      const command = typeof obj.command === 'string' ? obj.command : undefined;
-      if (!url && !command) continue;
-
-      const rawHeaders: Record<string, string> = {
-        ...(asStringRecord(obj.http_headers) ?? {}),
-      };
-      const envHttpHeaders = asStringRecord(obj.env_http_headers);
-      if (envHttpHeaders) {
-        for (const [headerName, envVarName] of Object.entries(envHttpHeaders)) {
-          rawHeaders[headerName] = `\${${envVarName}}`;
-        }
-      }
-      if (typeof obj.bearer_token_env_var === 'string' && obj.bearer_token_env_var.trim()) {
-        rawHeaders.Authorization = `Bearer \${${obj.bearer_token_env_var.trim()}}`;
-      }
-
-      const headers = sanitizeRecordForStorage(
-        Object.keys(rawHeaders).length > 0 ? rawHeaders : undefined
+    const servers = parseMcpConfig(descriptor.mcp.format, descriptor.mcp.keyPath, raw).servers();
+    const entries =
+      dialect.listEntries?.(servers) ??
+      Object.entries(servers).filter(
+        (pair): pair is [string, Record<string, unknown>] =>
+          Boolean(pair[1]) && typeof pair[1] === 'object' && !Array.isArray(pair[1])
       );
-      const env = sanitizeRecordForStorage(asStringRecord(obj.env));
-      result.push({
-        id,
-        harness: 'codex',
-        transport: url ? 'http' : 'stdio',
-        command,
-        args: asStringArray(obj.args),
-        url,
-        headers,
-        env,
-        envVars: asStringArray(obj.env_vars),
-        timeoutSec: typeof obj.tool_timeout_sec === 'number' ? obj.tool_timeout_sec : undefined,
-        authType: inferAuthType(undefined, headers),
-        enabled: obj.enabled !== false,
-        enabledTools: asStringArray(obj.enabled_tools),
-        disabledTools: asStringArray(obj.disabled_tools),
-      });
-    }
-    return result;
-  } catch {
-    return [];
-  }
-}
-
-function extractOpenCodeEntry(id: string, entry: Record<string, unknown>): RawDiscoveredMcp | null {
-  if (IGNORED_BUILTIN_MCPS.has(id)) return null;
-  const url = typeof entry.url === 'string' ? entry.url : undefined;
-  const cmdArr = asStringArray(entry.command);
-  const command = cmdArr?.[0];
-  const args = cmdArr ? cmdArr.slice(1) : undefined;
-  if (!url && !command) return null;
-
-  const headers = sanitizeRecordForStorage(asStringRecord(entry.headers));
-  const env = sanitizeRecordForStorage(asStringRecord(entry.environment));
-  const transport: 'stdio' | 'http' | 'sse' =
-    entry.type === 'remote' || url ? 'http' : 'stdio';
-
-  return {
-    id,
-    harness: 'opencode',
-    transport,
-    command,
-    args: args && args.length > 0 ? args : undefined,
-    url,
-    headers,
-    env,
-    authType: inferAuthType(undefined, headers),
-    enabled: entry.enabled !== false,
-  };
-}
-
-async function scanOpenCodeMcps(configPath: string): Promise<RawDiscoveredMcp[]> {
-  const raw = await readIfExists(configPath);
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const mcp = parsed.mcp;
-    if (!mcp || typeof mcp !== 'object') return [];
-
     const result: RawDiscoveredMcp[] = [];
-    for (const [key, val] of Object.entries(mcp as Record<string, unknown>)) {
-      if (!val || typeof val !== 'object') continue;
-      const obj = val as Record<string, unknown>;
-      // Handle occasional nested `mcp.servers.<name>` layout gracefully while supporting standard `mcp.<name>`
-      if (key === 'servers' && !obj.type && !obj.url && !obj.command) {
-        for (const [nestedId, nestedVal] of Object.entries(obj)) {
-          if (nestedVal && typeof nestedVal === 'object') {
-            const item = extractOpenCodeEntry(nestedId, nestedVal as Record<string, unknown>);
-            if (item) result.push(item);
-          }
-        }
-        continue;
-      }
-      const item = extractOpenCodeEntry(key, obj);
+    for (const [id, entry] of entries) {
+      if (IGNORED_BUILTIN_MCPS.has(id)) continue;
+      const item = dialect.readEntry(id, entry, ctx);
       if (item) result.push(item);
-    }
-    return result;
-  } catch {
-    return [];
-  }
-}
-
-async function scanHermesMcps(configPath: string): Promise<RawDiscoveredMcp[]> {
-  const raw = await readIfExists(configPath);
-  if (!raw) return [];
-  try {
-    const parsed = YAML.parse(raw) as Record<string, unknown>;
-    const servers = parsed?.mcp_servers;
-    if (!servers || typeof servers !== 'object') return [];
-
-    const result: RawDiscoveredMcp[] = [];
-    for (const [id, entry] of Object.entries(servers as Record<string, unknown>)) {
-      if (IGNORED_BUILTIN_MCPS.has(id) || !entry || typeof entry !== 'object') continue;
-      const obj = entry as Record<string, unknown>;
-      const url = typeof obj.url === 'string' ? obj.url : undefined;
-      const command = typeof obj.command === 'string' ? obj.command : undefined;
-      if (!url && !command) continue;
-
-      const headers = sanitizeRecordForStorage(asStringRecord(obj.headers));
-      const env = sanitizeRecordForStorage(asStringRecord(obj.env));
-      const toolsObj =
-        obj.tools && typeof obj.tools === 'object'
-          ? (obj.tools as Record<string, unknown>)
-          : undefined;
-      const transport: 'stdio' | 'http' | 'sse' = url
-        ? obj.transport === 'sse'
-          ? 'sse'
-          : 'http'
-        : 'stdio';
-
-      result.push({
-        id,
-        harness: 'hermes',
-        transport,
-        command,
-        args: asStringArray(obj.args),
-        url,
-        headers,
-        env,
-        timeoutSec: typeof obj.timeout === 'number' ? obj.timeout : undefined,
-        authType: inferAuthType(obj.auth, headers),
-        enabled: obj.enabled !== false,
-        enabledTools: toolsObj ? asStringArray(toolsObj.include) : undefined,
-        disabledTools: toolsObj ? asStringArray(toolsObj.exclude) : undefined,
-      });
-    }
-    return result;
-  } catch {
-    return [];
-  }
-}
-
-async function scanAntigravityMcps(configPath: string): Promise<RawDiscoveredMcp[]> {
-  const raw = await readIfExists(configPath);
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const servers = parsed.mcpServers;
-    if (!servers || typeof servers !== 'object') return [];
-
-    const result: RawDiscoveredMcp[] = [];
-    for (const [id, entry] of Object.entries(servers as Record<string, unknown>)) {
-      if (IGNORED_BUILTIN_MCPS.has(id) || !entry || typeof entry !== 'object') continue;
-      const obj = entry as Record<string, unknown>;
-      const url =
-        typeof obj.serverUrl === 'string'
-          ? obj.serverUrl
-          : typeof obj.url === 'string'
-            ? obj.url
-            : undefined;
-      const command = typeof obj.command === 'string' ? obj.command : undefined;
-      if (!url && !command) continue;
-
-      const headers = sanitizeRecordForStorage(asStringRecord(obj.headers));
-      const env = sanitizeRecordForStorage(asStringRecord(obj.env));
-      result.push({
-        id,
-        harness: 'antigravity',
-        transport: url ? 'http' : 'stdio',
-        command,
-        args: asStringArray(obj.args),
-        url,
-        headers,
-        env,
-        authType: inferAuthType(undefined, headers),
-        enabled: obj.disabled !== true,
-      });
     }
     return result;
   } catch {
@@ -270,15 +49,17 @@ export interface McpScanReport {
 }
 
 /**
- * Scan all 4 target harnesses for configured MCP servers and merge them into a unified catalog.
+ * Scan every known harness for configured MCP servers and merge them into a unified catalog.
  */
 export async function scanMcps(paths: HostPaths): Promise<McpScanReport> {
-  const discovered = [
-    ...(await scanCodexMcps(paths.harnesses.codex.configPath)),
-    ...(await scanOpenCodeMcps(paths.harnesses.opencode.configPath)),
-    ...(await scanHermesMcps(paths.harnesses.hermes.configPath)),
-    ...(await scanAntigravityMcps(paths.harnesses.antigravity.configPath)),
-  ];
+  // Legacy merge order (codex, opencode, hermes, antigravity) decides the "primary" entry; keep it.
+  const mergeOrder = ['codex', 'opencode', 'hermes', 'antigravity'];
+  const ordered = [...paths.harnessList].sort((a, b) => {
+    const ia = mergeOrder.indexOf(a.descriptor.id);
+    const ib = mergeOrder.indexOf(b.descriptor.id);
+    return (ia === -1 ? mergeOrder.length : ia) - (ib === -1 ? mergeOrder.length : ib);
+  });
+  const discovered = (await Promise.all(ordered.map(scanHarnessMcps))).flat();
 
   const byId = new Map<string, RawDiscoveredMcp[]>();
   for (const item of discovered) {
@@ -296,8 +77,10 @@ export async function scanMcps(paths: HostPaths): Promise<McpScanReport> {
     const mergedEnv = Object.assign({}, ...entries.map((e) => e.env ?? {}));
     const mergedEnvVars = Array.from(new Set(entries.flatMap((e) => e.envVars ?? [])));
 
-    const firstEnabledTools = entries.find((e) => e.enabledTools?.length)?.enabledTools;
-    const firstDisabledTools = entries.find((e) => e.disabledTools?.length)?.disabledTools;
+    const enabledSource = entries.find((e) => e.enabledTools?.length);
+    const disabledSource = entries.find((e) => e.disabledTools?.length);
+    const firstEnabledTools = enabledSource?.enabledTools;
+    const firstDisabledTools = disabledSource?.disabledTools;
 
     // Preserve per-harness overrides when the same server id uses a different transport/command/url
     const harnessOverrides: Record<
@@ -311,8 +94,14 @@ export async function scanMcps(paths: HostPaths): Promise<McpScanReport> {
         env?: Record<string, string>;
       }
     > = {};
+    // If harnesses disagree on how to reach the server (stdio vs url), pin every harness — including
+    // the primary — to its own transport. Otherwise the merged item carries both a command and a
+    // url, and harnesses without an override would be silently switched to the other transport.
+    const transportsDisagree = entries.some(
+      (e) => e.transport !== primary.transport || e.url !== primary.url || e.command !== primary.command
+    );
     for (const entry of entries) {
-      if (entry.transport !== primary.transport || entry.url !== primary.url || entry.command !== primary.command) {
+      if (transportsDisagree) {
         harnessOverrides[entry.harness] = {
           transport: entry.transport,
           command: entry.command,
@@ -323,6 +112,25 @@ export async function scanMcps(paths: HostPaths): Promise<McpScanReport> {
         };
       }
     }
+
+    // Harnesses often run the same server with per-harness env/args/headers (e.g. an env var naming
+    // the calling harness). When they disagree, pin each harness to its own on-disk values so a
+    // sync never rewrites one harness's entry with another harness's settings.
+    const pinPerHarness = <K extends 'env' | 'args' | 'headers'>(
+      key: K,
+      applies: (e: RawDiscoveredMcp) => boolean
+    ) => {
+      const relevant = entries.filter(applies);
+      const first = relevant[0];
+      if (!first || relevant.every((e) => deepEqualMcpEntry(e[key] ?? null, first[key] ?? null))) return;
+      for (const e of relevant) {
+        const empty = (key === 'args' ? [] : {}) as NonNullable<RawDiscoveredMcp[K]>;
+        harnessOverrides[e.harness] = { ...harnessOverrides[e.harness], [key]: e[key] ?? empty };
+      }
+    };
+    pinPerHarness('env', (e) => Boolean(e.command));
+    pinPerHarness('args', (e) => Boolean(e.command));
+    pinPerHarness('headers', (e) => Boolean(e.url));
 
     mcps.push({
       id,
@@ -339,6 +147,8 @@ export async function scanMcps(paths: HostPaths): Promise<McpScanReport> {
       discoveredIn: Array.from(new Set(entries.map((e) => e.harness))),
       defaultEnabledTools: firstEnabledTools,
       defaultDisabledTools: firstDisabledTools,
+      defaultEnabledToolsFrom: enabledSource?.harness,
+      defaultDisabledToolsFrom: disabledSource?.harness,
       harnessOverrides: Object.keys(harnessOverrides).length > 0 ? harnessOverrides : undefined,
     });
 

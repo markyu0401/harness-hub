@@ -1,17 +1,50 @@
-export type HarnessId = 'codex' | 'opencode' | 'antigravity' | 'hermes';
+/** Harness ids are open-ended: the server's descriptor catalog decides which exist. */
+export type HarnessId = string;
 
-export const HARNESS_META: Array<{
+export interface HarnessMeta {
   id: HarnessId;
   name: string;
   shortName: string;
   tagline: string;
   accent: string;
-}> = [
+}
+
+/** Shape of each entry in `HubStatePayload.harnesses` (from the server descriptor catalog). */
+export interface HarnessUiInfo {
+  id: string;
+  displayName: string;
+  shortName: string;
+  tagline: string;
+  accent: string;
+  builtin: boolean;
+}
+
+/**
+ * Harnesses shown in the UI. Seeded with the built-ins so the first paint works, then replaced in
+ * place by `syncHarnessMeta` with whatever the server reports (built-ins + user descriptors).
+ */
+export const HARNESS_META: HarnessMeta[] = [
   { id: 'codex', name: 'Codex', shortName: 'Codex', tagline: 'OpenAI Codex CLI & App', accent: 'emerald' },
   { id: 'opencode', name: 'OpenCode', shortName: 'OpenCode', tagline: 'Model-agnostic coding CLI', accent: 'sky' },
   { id: 'antigravity', name: 'Antigravity', shortName: 'AGY', tagline: 'T3 Code / ACP agent', accent: 'violet' },
   { id: 'hermes', name: 'Hermes', shortName: 'Hermes', tagline: 'Autonomous personal agent', accent: 'amber' },
+  { id: 'claude', name: 'Claude Code', shortName: 'Claude', tagline: 'Anthropic Claude Code CLI', accent: 'orange' },
 ];
+
+export function syncHarnessMeta(list: HarnessUiInfo[] | undefined): void {
+  if (!list || list.length === 0) return;
+  HARNESS_META.splice(
+    0,
+    HARNESS_META.length,
+    ...list.map((h) => ({
+      id: h.id,
+      name: h.displayName,
+      shortName: h.shortName,
+      tagline: h.tagline,
+      accent: h.accent,
+    }))
+  );
+}
 
 export interface SkillLocation {
   source: string;
@@ -231,6 +264,8 @@ export interface SettingsPayload {
 
 export interface HubStatePayload {
   registry: RegistryFile;
+  harnesses?: HarnessUiInfo[];
+  harnessCatalogErrors?: Array<{ file: string; error: string }>;
   detections: Record<HarnessId, HarnessDetectionResult>;
   plans: Record<HarnessId, SyncPlan>;
   pendingChangesCount: number;

@@ -60,5 +60,10 @@ This roadmap breaks the project into 4 concrete milestones so every phase produc
 
 - [x] **M4.1** `launchd` (macOS) / `systemd` (Linux) background service installer (`harness-hub service install`)
 - [x] **M4.2** Consolidation wizard (helps clean up scattered duplicate skills into a single canonical pool safely)
-- [ ] **M4.3** `Claude Code` & `Cursor` adapters
+- [ ] **M4.3** Harness onboarding
+  - [x] Declarative harness descriptors (built-in catalog + `~/.harness-hub/harnesses/*.yaml`), generic adapter, `standard` / `codex` / `opencode` / `hermes` dialects
+  - [x] `Claude Code` (`~/.claude.json` user-scope `mcpServers`, `~/.claude/skills`, `/mcp/claude`, `claude mcp list` live probe)
+  - [ ] "Scan host" discovery page: detect known harnesses, infer unknown `mcpServers` configs, classify skill sources, one-click connect
+  - [ ] Multiple instances per harness (Hermes profiles, multiple T3 Antigravity profiles)
+  - [ ] `Cursor` descriptor
 - [x] **M4.4** Demo GIF/screenshots, isolated English demo sandbox (`pnpm demo`), and comprehensive setup guide (`docs/SETUP.md`) — `v0.1.0` Release tag pending M4.3

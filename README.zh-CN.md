@@ -34,7 +34,7 @@
 
 ## 项目阶段
 
-已完成 **M0–M3 与 M4.1–M4.2**（发现引擎 + 四端适配器 + 拖拽矩阵 Web UI + 内置 MCP 网关与探针校验 + `launchd`/`systemd` 常驻守护 + 一键整理向导 + PWA 桌面应用安装 + 英文 Demo 沙盒与文档）。剩余待办为 **M4.3 Claude Code / Cursor 适配器**，详见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+已完成 **M0–M3 与 M4.1–M4.2**（发现引擎 + 四端适配器 + 拖拽矩阵 Web UI + 内置 MCP 网关与探针校验 + `launchd`/`systemd` 常驻守护 + 一键整理向导 + PWA 桌面应用安装 + 英文 Demo 沙盒与文档）。已支持 **Claude Code**，新 harness 可通过 `~/.harness-hub/harnesses/*.yaml` 描述文件零代码接入；剩余待办为 **一键扫描本机发现 harness 与 Cursor 描述文件**，详见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ### 零风险体验 Demo 沙盒
 

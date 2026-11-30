@@ -117,6 +117,29 @@ HarnessHub ships with a web app manifest and service worker so you do not need t
    - Click **Verify Live** to run headless health checks (`codex app-server`, HTTP/Gateway MCP probes, and symlink integrity checks).
 6. **Instant Rollback**: Open **History** at any time to restore any previous snapshot.
 
+### Adding a harness without code
+
+Drop a descriptor into `~/.harness-hub/harnesses/<id>.yaml` and restart the service. HarnessHub scans the
+new harness on start, imports its existing skills and MCP servers without changing anything, and serves a
+gateway endpoint at `/mcp/<id>`. Example for a harness that uses the common `mcpServers` JSON shape:
+
+```yaml
+id: toyagent
+displayName: Toy Agent
+detect: { bins: [toyagent], paths: [~/.toyagent] }
+locations:
+  - skillsDir: ~/.toyagent/skills
+    configPath: ~/.toyagent/settings.json
+mcp:
+  format: json            # json | toml | yaml
+  keyPath: [mcpServers]   # where the servers object lives
+  dialect: standard       # standard | codex | opencode | hermes
+  urlKey: url             # key for remote server URLs (e.g. serverUrl, httpUrl)
+  typeField: false        # write `type: stdio|http|sse` on each entry
+```
+
+Invalid descriptor files are reported in `/api/state` (`harnessCatalogErrors`) and never break built-in harnesses.
+
 ---
 
 ## 7. Settings & Remote Access

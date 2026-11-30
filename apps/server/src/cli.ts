@@ -56,7 +56,7 @@ async function runServe(argv: string[]) {
       console.log(`  - Remote Web UI: http://${ip}:${port}/`);
     }
   }
-  console.log(`  - MCP Gateway:  http://127.0.0.1:${port}/mcp/{codex,opencode,antigravity,hermes}`);
+  console.log(`  - MCP Gateway:  http://127.0.0.1:${port}/mcp/{${paths.harnessIds.join(',')}}`);
 
   const shutdown = async () => {
     await app.close();

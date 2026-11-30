@@ -1,15 +1,21 @@
-import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
-import { extractExactEnvVarName, normalizeSecretReference } from '../secrets.js';
-import { BaseHarnessAdapter, type ConfigPlanOutput } from './base-adapter.js';
 import {
-  computeMcpConfigActions,
-  deepEqualMcpEntry,
-  resolveEffectiveMcp,
-} from './mcp-config-helper.js';
-import type { DesiredMcpEntry, HarnessDesiredState } from './types.js';
+  extractExactEnvVarName,
+  normalizeSecretReference,
+  sanitizeRecordForStorage,
+} from '../secrets.js';
+import {
+  asStringArray,
+  asStringRecord,
+  inferAuthType,
+  type DialectContext,
+  type McpDialectImpl,
+  type RawDiscoveredMcp,
+} from './dialect.js';
+import { resolveEffectiveMcp, resolveToolFilter } from './mcp-config-helper.js';
+import type { DesiredMcpEntry } from './types.js';
 
-function buildCodexEntry(entry: DesiredMcpEntry): Record<string, unknown> {
-  const item = resolveEffectiveMcp(entry.item, 'codex');
+function buildCodexEntry(entry: DesiredMcpEntry, ctx: DialectContext): Record<string, unknown> {
+  const item = resolveEffectiveMcp(entry.item, ctx.harnessId);
   const { allocation } = entry;
   const out: Record<string, unknown> = {};
 
@@ -58,8 +64,7 @@ function buildCodexEntry(entry: DesiredMcpEntry): Record<string, unknown> {
     out.tool_timeout_sec = item.timeoutSec;
   }
 
-  const enabledTools = allocation.enabledTools ?? item.defaultEnabledTools;
-  const disabledTools = allocation.disabledTools ?? item.defaultDisabledTools;
+  const { enabledTools, disabledTools } = resolveToolFilter(item, allocation, ctx.harnessId);
   if (enabledTools && enabledTools.length > 0) {
     out.enabled_tools = enabledTools;
   }
@@ -70,79 +75,53 @@ function buildCodexEntry(entry: DesiredMcpEntry): Record<string, unknown> {
   return out;
 }
 
-export class CodexAdapter extends BaseHarnessAdapter {
-  readonly id = 'codex' as const;
-  readonly displayName = 'Codex';
+function readCodexEntry(
+  id: string,
+  obj: Record<string, unknown>,
+  ctx: DialectContext
+): RawDiscoveredMcp | null {
+  const url = typeof obj.url === 'string' ? obj.url : undefined;
+  const command = typeof obj.command === 'string' ? obj.command : undefined;
+  if (!url && !command) return null;
 
-  protected parseConfiguredMcpKeys(configText: string): string[] {
-    try {
-      const parsed = parseToml(configText) as Record<string, unknown>;
-      const servers = parsed.mcp_servers;
-      if (!servers || typeof servers !== 'object') return [];
-      return Object.keys(servers as Record<string, unknown>).sort();
-    } catch {
-      return [];
+  const rawHeaders: Record<string, string> = {
+    ...(asStringRecord(obj.http_headers) ?? {}),
+  };
+  const envHttpHeaders = asStringRecord(obj.env_http_headers);
+  if (envHttpHeaders) {
+    for (const [headerName, envVarName] of Object.entries(envHttpHeaders)) {
+      rawHeaders[headerName] = `\${${envVarName}}`;
     }
   }
-
-  protected planConfigUpdate(
-    currentConfigText: string | undefined,
-    desired: HarnessDesiredState,
-    managedMcpKeys: string[],
-    availableEnvVars?: Set<string>
-  ): ConfigPlanOutput {
-    const beforeText = currentConfigText ?? '';
-    const parsed: Record<string, unknown> = beforeText.trim()
-      ? (parseToml(beforeText) as Record<string, unknown>)
-      : {};
-
-    const existingServers: Record<string, unknown> =
-      parsed.mcp_servers && typeof parsed.mcp_servers === 'object'
-        ? { ...(parsed.mcp_servers as Record<string, unknown>) }
-        : {};
-
-    const currentKeys = Object.keys(existingServers);
-    const comp = computeMcpConfigActions<Record<string, unknown>>({
-      configPath: this.configPath,
-      currentKeys,
-      desired,
-      managedMcpKeys,
-      buildEntry: buildCodexEntry,
-      buildGatewayEntry: (gw) => ({ url: gw.url }),
-      explicitlyDisabledIds: desired.disabledMcpIds,
-      existingEntries: existingServers,
-      availableEnvVars,
-      isSameEntry: (key, nextEntry) => deepEqualMcpEntry(existingServers[key], nextEntry),
-    });
-
-    if (comp.actions.length === 0) {
-      return {
-        changed: false,
-        actions: [],
-        beforeText,
-        afterText: beforeText,
-        nextManagedMcpKeys: comp.nextManagedMcpKeys,
-        warnings: comp.warnings,
-      };
-    }
-
-    for (const [id, entry] of comp.desiredEntries) {
-      existingServers[id] = entry;
-    }
-    for (const key of comp.removeKeys) {
-      delete existingServers[key];
-    }
-
-    parsed.mcp_servers = existingServers;
-    const afterText = stringifyToml(parsed) + '\n';
-
-    return {
-      changed: true,
-      actions: comp.actions,
-      beforeText,
-      afterText,
-      nextManagedMcpKeys: comp.nextManagedMcpKeys,
-      warnings: comp.warnings,
-    };
+  if (typeof obj.bearer_token_env_var === 'string' && obj.bearer_token_env_var.trim()) {
+    rawHeaders.Authorization = `Bearer \${${obj.bearer_token_env_var.trim()}}`;
   }
+
+  const headers = sanitizeRecordForStorage(
+    Object.keys(rawHeaders).length > 0 ? rawHeaders : undefined
+  );
+  const env = sanitizeRecordForStorage(asStringRecord(obj.env));
+  return {
+    id,
+    harness: ctx.harnessId,
+    transport: url ? 'http' : 'stdio',
+    command,
+    args: asStringArray(obj.args),
+    url,
+    headers,
+    env,
+    envVars: asStringArray(obj.env_vars),
+    timeoutSec: typeof obj.tool_timeout_sec === 'number' ? obj.tool_timeout_sec : undefined,
+    authType: inferAuthType(undefined, headers),
+    enabled: obj.enabled !== false,
+    enabledTools: asStringArray(obj.enabled_tools),
+    disabledTools: asStringArray(obj.disabled_tools),
+  };
 }
+
+/** Codex `config.toml` `[mcp_servers.*]` dialect (env_http_headers, bearer_token_env_var, tool filters). */
+export const codexDialect: McpDialectImpl = {
+  buildEntry: buildCodexEntry,
+  buildGatewayEntry: (url) => ({ url }),
+  readEntry: readCodexEntry,
+};

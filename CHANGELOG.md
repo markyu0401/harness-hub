@@ -5,6 +5,15 @@ All notable changes to HarnessHub are documented in this file.
 ## [0.1.0-rc] - Unreleased (Preparing v0.1.0)
 
 ### Added
+- **Declarative Harness Descriptors & Claude Code Support**: Harnesses are now data (`HarnessDescriptor`) driven by one generic adapter; add a harness with a YAML file in `~/.harness-hub/harnesses/` and no code. Ships Claude Code (`~/.claude.json` + `~/.claude/skills`, `/mcp/claude`, `claude mcp list` live probe). New harnesses are scanned automatically on service start.
+
+### Fixed
+- Cross-harness MCP merge no longer lets one harness inherit another's per-harness `env` / `args` / `headers`, transport (stdio vs URL) or tool filters on sync (e.g. `HINDSIGHT_MCP_HARNESS` or a Hermes `tools.include` leaking into Codex).
+- A harness with no recorded allocation for an MCP no longer plans to remove that MCP from its config.
+- Skills a harness already ships in a nested folder (Hermes categories, Claude plugin-synced skills) are no longer linked a second time at the top level.
+- Applying a plan re-reads the config first, so writes a harness made after the plan (e.g. Claude Code updating `~/.claude.json`) are kept.
+- With several T3 Antigravity profiles, the in-use profile (non-empty, most recently modified config) is chosen instead of the first directory name.
+
 - **Multi-Harness Discovery & Origin Attribution (`@harness-hub/core`)**: Automatic discovery across Codex, OpenCode, Hermes, Antigravity, Claude, Gemini, and shared `~/.agents/skills`, with SHA-256 deduplication, divergent conflict reporting, nested category support, and portability linting.
 - **Safe Bidirectional Sync Adapters**: Inspectable `SyncPlan` preview, timestamped pre-mutation backups, manifest-tracked symlinks, and structured TOML/JSON/YAML config syncing for Codex, OpenCode, Hermes, and Antigravity.
 - **One-Click Skill Library Organizer**: Safely consolidates scattered duplicates into `~/.agents/skills`, flattens multi-hop symlinks, preserves nested categories, and supports full undo archives.

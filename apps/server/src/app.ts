@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import {
-  HARNESS_IDS,
   HarnessIdSchema,
   applyLibraryOrganization,
   buildDesiredStateForHarness,
@@ -34,6 +33,7 @@ import {
   sanitizeSettingsForApi,
   saveRegistry,
   saveSettings,
+  toHarnessUiInfo,
   undoLibraryOrganization,
   uninstallBackgroundService,
   verifyPasscode,
@@ -118,9 +118,8 @@ function sanitizeRegistryForApi(registry: RegistryFile): RegistryFile {
 }
 
 function sanitizePlansForApi(plans: Record<HarnessId, SyncPlan>): Record<HarnessId, SyncPlan> {
-  const out = {} as Record<HarnessId, SyncPlan>;
-  for (const h of HARNESS_IDS) {
-    const p = plans[h];
+  const out: Record<HarnessId, SyncPlan> = {};
+  for (const [h, p] of Object.entries(plans)) {
     out[h] = {
       harnessId: p.harnessId,
       displayName: p.displayName,
@@ -144,6 +143,8 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
     hubDir: options.hubDir,
   });
   const adapters = createAdapters(paths);
+  const harnessIds = paths.harnessIds;
+  const isKnownHarness = (id: string) => Object.prototype.hasOwnProperty.call(adapters, id);
   const gateway = new McpGatewayManager(paths.homeDir);
 
   let settings = await loadSettings(paths.hubDir);
@@ -157,7 +158,13 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
     'cli.js'
   );
 
-  if (options.autoScanOnStart !== false && (!registry.lastScanAt || registry.skills.length === 0)) {
+  // Also scan when a harness is known to this host but missing from the registry (newly added
+  // built-in or user descriptor), so it shows up already populated with what is on disk.
+  const hasUnregisteredHarness = paths.harnessIds.some((h) => !registry.harnesses[h]);
+  if (
+    options.autoScanOnStart !== false &&
+    (!registry.lastScanAt || registry.skills.length === 0 || hasUnregisteredHarness)
+  ) {
     registry = await discoverAndMergeRegistry(paths, registry);
     await saveRegistry(paths.registryPath, registry);
   }
@@ -167,9 +174,9 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
 
   async function computeAllPlans(): Promise<Record<HarnessId, SyncPlan>> {
     const entries = await Promise.all(
-      HARNESS_IDS.map(async (h) => {
+      harnessIds.map(async (h) => {
         const desired = buildDesiredStateForHarness(registry, h);
-        const plan = await adapters[h].planSync(desired);
+        const plan = await adapters[h]!.planSync(desired);
         return [h, plan] as const;
       })
     );
@@ -178,7 +185,7 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
 
   async function computeDetections(): Promise<Record<HarnessId, HarnessDetectionResult>> {
     const entries = await Promise.all(
-      HARNESS_IDS.map(async (h) => [h, await adapters[h].detect()] as const)
+      harnessIds.map(async (h) => [h, await adapters[h]!.detect()] as const)
     );
     return Object.fromEntries(entries) as Record<HarnessId, HarnessDetectionResult>;
   }
@@ -201,13 +208,15 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
       oauthEntries.filter(([, s]) => s.present)
     );
     const plans = sanitizePlansForApi(rawPlans);
-    const pendingChangesCount = HARNESS_IDS.reduce(
-      (sum, h) => sum + plans[h].actions.filter((a) => a.kind !== 'symlink_skip_unmanaged').length,
+    const pendingChangesCount = harnessIds.reduce(
+      (sum, h) => sum + (plans[h]?.actions ?? []).filter((a) => a.kind !== 'symlink_skip_unmanaged').length,
       0
     );
 
     return {
       registry: sanitizeRegistryForApi(registry),
+      harnesses: paths.harnessList.map((h) => toHarnessUiInfo(h.descriptor)),
+      harnessCatalogErrors: paths.harnessCatalogErrors,
       detections,
       plans,
       pendingChangesCount,
@@ -326,7 +335,7 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
     if (patch.port !== undefined) next.port = patch.port;
     if (patch.exposeSkillsMcp !== undefined) {
       next.exposeSkillsMcp = patch.exposeSkillsMcp;
-      for (const h of HARNESS_IDS) {
+      for (const h of harnessIds) {
         const currentHarness = registry.harnesses[h];
         if (currentHarness) {
           currentHarness.exposeSkillsMcp = patch.exposeSkillsMcp;
@@ -422,6 +431,10 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
       return { error: parsed.error.message };
     }
     const { skillId, harnessId, assigned, harnesses } = parsed.data;
+    if (harnessId !== undefined && !isKnownHarness(harnessId)) {
+      reply.code(404);
+      return { error: `Unknown harness '${harnessId}'` };
+    }
     const skillExists = registry.skills.some((s) => s.id === skillId);
     if (!skillExists) {
       reply.code(404);
@@ -433,7 +446,7 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
       row[harnessId] = assigned;
     }
     if (harnesses) {
-      for (const h of HARNESS_IDS) {
+      for (const h of harnessIds) {
         if (typeof harnesses[h] === 'boolean') {
           row[h] = harnesses[h];
         }
@@ -451,6 +464,11 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
       return { error: parsed.error.message };
     }
     const { mcpId, harnessId, enabled, mode, enabledTools, disabledTools } = parsed.data;
+    if (!isKnownHarness(harnessId)) {
+      reply.code(404);
+      return { error: `Unknown harness '${harnessId}'` };
+    }
+    const harnessDescriptor = paths.harnessList.find((h) => h.descriptor.id === harnessId)?.descriptor;
     const mcpItem = registry.mcps.find((m) => m.id === mcpId);
     if (!mcpItem) {
       reply.code(404);
@@ -465,7 +483,7 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
       const usesOpRef = hasOpReferences(mcpItem.headers) || hasOpReferences(mcpItem.env);
       const needsGatewayForHarness =
         usesOpRef ||
-        (harnessId === 'antigravity' && hasSecretBackedAuth(mcpItem)) ||
+        (harnessDescriptor?.mcp.headerEnvExpansion === false && hasSecretBackedAuth(mcpItem)) ||
         ((mcpItem.authType === 'bearer' || mcpItem.authType === 'header') &&
           !mcpItem.discoveredIn.includes(harnessId));
 
@@ -520,7 +538,7 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
     registry.mcps.push(item);
     registry.mcps.sort((a, b) => a.id.localeCompare(b.id));
     registry.allocations.mcps[item.id] = Object.fromEntries(
-      HARNESS_IDS.map((h) => [h, { enabled: false, mode: 'gateway' as const }])
+      harnessIds.map((h) => [h, { enabled: false, mode: 'gateway' as const }])
     );
 
     await saveRegistry(paths.registryPath, registry);
@@ -596,10 +614,10 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
   app.post('/api/apply', async () => {
     const rawPlans = await computeAllPlans();
     const results = [];
-    for (const h of HARNESS_IDS) {
+    for (const h of harnessIds) {
       const plan = rawPlans[h];
-      if (plan.hasChanges) {
-        results.push(await adapters[h].applySync(plan, paths.backupsDir));
+      if (plan?.hasChanges) {
+        results.push(await adapters[h]!.applySync(plan, paths.backupsDir));
       }
     }
     registry.lastApplyAt = new Date().toISOString();
@@ -628,7 +646,7 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
 
   app.post('/api/verify', async () => {
     const [verifications, mcpProbes] = await Promise.all([
-      Promise.all(HARNESS_IDS.map((h) => adapters[h].verifyLive())),
+      Promise.all(harnessIds.map((h) => adapters[h]!.verifyLive())),
       Promise.all(
         registry.mcps
           .filter((m) => Boolean(m.url))
@@ -676,7 +694,7 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
   // Built-in Streamable HTTP MCP Gateway per harness: /mcp/:harness
   app.all<{ Params: { harness: string } }>('/mcp/:harness', async (request, reply) => {
     const parsedHarness = HarnessIdSchema.safeParse(request.params.harness);
-    if (!parsedHarness.success) {
+    if (!parsedHarness.success || !isKnownHarness(parsedHarness.data)) {
       reply.code(404);
       return { error: `Unknown harness '${request.params.harness}'` };
     }

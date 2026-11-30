@@ -1,33 +1,7 @@
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { loadHarnessCatalog, resolveHarness } from './harnesses/loader.js';
 import type { HostPaths } from './types.js';
-
-function findAntigravityProfileDir(homeDir: string): { skillsDir: string; configPath: string } {
-  const t3AgyRoot = path.join(homeDir, '.t3', 'userdata', 'providers', 'antigravity');
-  if (fs.existsSync(t3AgyRoot)) {
-    try {
-      const entries = fs.readdirSync(t3AgyRoot, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const cfgDir = path.join(t3AgyRoot, entry.name, 'config');
-        if (fs.existsSync(cfgDir)) {
-          return {
-            skillsDir: path.join(cfgDir, 'skills'),
-            configPath: path.join(cfgDir, 'mcp_config.json'),
-          };
-        }
-      }
-    } catch {
-      // Ignore unreadable directory and fall back to default path.
-    }
-  }
-
-  return {
-    skillsDir: path.join(homeDir, '.gemini', 'config', 'skills'),
-    configPath: path.join(homeDir, '.gemini', 'antigravity', 'mcp_config.json'),
-  };
-}
 
 /**
  * Resolve all host paths for HarnessHub.
@@ -39,19 +13,27 @@ export function resolveHostPaths(options?: {
 }): HostPaths {
   const homeDir = path.resolve(options?.homeDir ?? os.homedir());
   const hubDir = path.resolve(options?.hubDir ?? path.join(homeDir, '.harness-hub'));
-  const agy = findAntigravityProfileDir(homeDir);
-  const geminiSkillsDir = path.join(homeDir, '.gemini', 'config', 'skills');
+  const catalog = loadHarnessCatalog(hubDir);
+  const harnessList = catalog.descriptors.map((d) => resolveHarness(d, homeDir));
 
+  // Shared pool first; built-ins keep their historical scan order, extra harnesses follow.
+  const scanOrder = ['hermes', 'opencode', 'codex', 'claude', 'antigravity'];
+  const orderedForScan = [...harnessList].sort((a, b) => {
+    const ia = scanOrder.indexOf(a.descriptor.id);
+    const ib = scanOrder.indexOf(b.descriptor.id);
+    return (ia === -1 ? scanOrder.length : ia) - (ib === -1 ? scanOrder.length : ib);
+  });
   const skillScanDirs: HostPaths['skillScanDirs'] = [
     { source: 'agents', dir: path.join(homeDir, '.agents', 'skills') },
-    { source: 'hermes', dir: path.join(homeDir, '.hermes', 'skills') },
-    { source: 'opencode', dir: path.join(homeDir, '.config', 'opencode', 'skills') },
-    { source: 'codex', dir: path.join(homeDir, '.codex', 'skills') },
-    { source: 'claude', dir: path.join(homeDir, '.claude', 'skills') },
-    { source: 'antigravity', dir: agy.skillsDir },
   ];
-
-  if (agy.skillsDir !== geminiSkillsDir) {
+  const seenDirs = new Set(skillScanDirs.map((s) => s.dir));
+  for (const h of orderedForScan) {
+    if (seenDirs.has(h.skillsDir)) continue;
+    seenDirs.add(h.skillsDir);
+    skillScanDirs.push({ source: h.descriptor.id, dir: h.skillsDir });
+  }
+  const geminiSkillsDir = path.join(homeDir, '.gemini', 'config', 'skills');
+  if (!seenDirs.has(geminiSkillsDir)) {
     skillScanDirs.push({ source: 'gemini', dir: geminiSkillsDir });
   }
 
@@ -62,20 +44,11 @@ export function resolveHostPaths(options?: {
     backupsDir: path.join(hubDir, 'backups'),
     canonicalSkillsDir: path.join(hubDir, 'skills'),
     skillScanDirs,
-    harnesses: {
-      codex: {
-        skillsDir: path.join(homeDir, '.codex', 'skills'),
-        configPath: path.join(homeDir, '.codex', 'config.toml'),
-      },
-      opencode: {
-        skillsDir: path.join(homeDir, '.config', 'opencode', 'skills'),
-        configPath: path.join(homeDir, '.config', 'opencode', 'opencode.json'),
-      },
-      antigravity: agy,
-      hermes: {
-        skillsDir: path.join(homeDir, '.hermes', 'skills'),
-        configPath: path.join(homeDir, '.hermes', 'config.yaml'),
-      },
-    },
+    harnessIds: harnessList.map((h) => h.descriptor.id),
+    harnessList,
+    harnesses: Object.fromEntries(
+      harnessList.map((h) => [h.descriptor.id, { skillsDir: h.skillsDir, configPath: h.configPath }])
+    ),
+    harnessCatalogErrors: catalog.errors,
   };
 }

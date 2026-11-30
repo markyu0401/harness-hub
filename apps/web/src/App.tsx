@@ -41,10 +41,18 @@ import {
 } from './components/DrawersAndModals';
 import { HarnessDropCard } from './components/HarnessDropCard';
 import { PasscodeLockScreen, SettingsModal } from './components/SettingsModal';
-import { HARNESS_META, type HarnessId, type HubStatePayload, type SkillItem } from './types';
+import {
+  HARNESS_META,
+  syncHarnessMeta,
+  type HarnessId,
+  type HubStatePayload,
+  type SkillItem,
+} from './types';
 
 export function App() {
   const [state, setState] = useState<HubStatePayload | null>(null);
+  // Harness list comes from the server's descriptor catalog; keep the shared meta in sync before children render.
+  syncHarnessMeta(state?.harnesses);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [dark, setDark] = useState(true);
