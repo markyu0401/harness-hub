@@ -95,4 +95,6 @@ export const opencodeDialect: McpDialectImpl = {
     return out;
   },
   readEntry: readOpenCodeEntry,
+  // Keep fields such as `timeout` that HarnessHub does not model.
+  ownedKeys: () => ['type', 'url', 'enabled', 'headers', 'oauth', 'command', 'environment'],
 };

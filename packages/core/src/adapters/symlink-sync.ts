@@ -36,7 +36,8 @@ async function resolveSafePath(p: string): Promise<string> {
 export async function planSkillSymlinks(
   skillsDir: string,
   desiredSkills: Array<{ id: string; canonicalPath: string }>,
-  manifest: HarnessManifest
+  manifest: HarnessManifest,
+  heldSkillIds: Set<string> = new Set()
 ): Promise<SymlinkPlanResult> {
   const operations: SymlinkOperation[] = [];
   const warnings: string[] = [];
@@ -47,6 +48,7 @@ export async function planSkillSymlinks(
   const resolvedSkillsDir = await resolveSafePath(skillsDir);
 
   for (const { id, canonicalPath } of desiredSkills) {
+    if (heldSkillIds.has(id)) continue;
     const resolvedCanonical = await resolveSafePath(canonicalPath);
 
     // If the canonical skill already physically lives inside this harness's skillsDir
@@ -69,6 +71,7 @@ export async function planSkillSymlinks(
         linkPath,
         targetPath: resolvedCanonical,
         action: {
+          itemKey: `skill:${id}`,
           kind: 'symlink_create',
           target: linkPath,
           summary: `Link skill '${id}'`,
@@ -90,6 +93,7 @@ export async function planSkillSymlinks(
         linkPath,
         targetPath: resolvedCanonical,
         action: {
+          itemKey: `skill:${id}`,
           kind: 'symlink_update',
           target: linkPath,
           summary: `Update symlink for skill '${id}'`,
@@ -108,6 +112,7 @@ export async function planSkillSymlinks(
       skillId: id,
       linkPath,
       action: {
+        itemKey: `skill:${id}`,
         kind: 'symlink_skip_unmanaged',
         target: linkPath,
         summary: `Preserve unmanaged '${id}'`,
@@ -118,7 +123,7 @@ export async function planSkillSymlinks(
 
   // Remove only symlinks that HarnessHub itself previously created and are no longer desired
   for (const managedId of managedSet) {
-    if (desiredMap.has(managedId)) continue;
+    if (desiredMap.has(managedId) || heldSkillIds.has(managedId)) continue;
     const linkPath = path.join(skillsDir, managedId);
     try {
       const lstat = await fs.lstat(linkPath);
@@ -127,6 +132,7 @@ export async function planSkillSymlinks(
           skillId: managedId,
           linkPath,
           action: {
+            itemKey: `skill:${managedId}`,
             kind: 'symlink_remove',
             target: linkPath,
             summary: `Unlink skill '${managedId}'`,

@@ -7,6 +7,8 @@ import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import {
   HarnessIdSchema,
+  acceptDrift,
+  bootstrapBaselineEntry,
   applyLibraryOrganization,
   buildDesiredStateForHarness,
   createAdapters,
@@ -20,9 +22,11 @@ import {
   listBackupSnapshots,
   listHostIpv4Addresses,
   listOrganizeArchives,
+  loadDriftBaseline,
   loadRegistry,
   loadSettings,
   maskRecordForUi,
+  planHarnessWithDrift,
   planLibraryOrganization,
   probeHttpMcpServer,
   resolveBindHost,
@@ -31,6 +35,7 @@ import {
   restoreBackupSnapshot,
   sanitizeRecordForStorage,
   sanitizeSettingsForApi,
+  saveDriftBaseline,
   saveRegistry,
   saveSettings,
   toHarnessUiInfo,
@@ -38,6 +43,7 @@ import {
   uninstallBackgroundService,
   verifyPasscode,
   type BackupSnapshot,
+  type DriftItem,
   type HarnessDetectionResult,
   type HarnessId,
   type HermesOAuthTokenStatus,
@@ -77,6 +83,12 @@ const McpAllocationPatchSchema = z.object({
   mode: z.enum(['direct', 'gateway']).optional(),
   enabledTools: z.array(z.string()).optional(),
   disabledTools: z.array(z.string()).optional(),
+});
+
+const DriftResolveSchema = z.object({
+  harnessId: HarnessIdSchema,
+  key: z.string().regex(/^(skill|mcp):.+$/),
+  action: z.enum(['accept', 'revert']),
 });
 
 const SettingsPatchSchema = z.object({
@@ -171,16 +183,38 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
 
   let lastVerifications: VerificationResult[] = [];
   let lastMcpProbes: McpProbeResult[] = [];
+  const driftBaseline = await loadDriftBaseline(paths.hubDir);
+  // First sight of a harness: record what counts as already applied, so edits made from now on are
+  // pending changes and changes to Hub-managed items made by something else show up as drift.
+  const unbaselined = harnessIds.filter((h) => !driftBaseline.harnesses[h]);
+  for (const h of unbaselined) {
+    driftBaseline.harnesses[h] = await bootstrapBaselineEntry(
+      adapters[h]!,
+      buildDesiredStateForHarness(registry, h)
+    );
+  }
+  if (unbaselined.length > 0) await saveDriftBaseline(paths.hubDir, driftBaseline);
 
-  async function computeAllPlans(): Promise<Record<HarnessId, SyncPlan>> {
+  /**
+   * Plans hold only the user's own pending changes; external changes (drift) are reported
+   * separately and never applied by a plain Apply.
+   */
+  async function computeAllPlans(): Promise<{
+    plans: Record<HarnessId, SyncPlan>;
+    drift: DriftItem[];
+    intents: Record<HarnessId, Record<string, string>>;
+  }> {
     const entries = await Promise.all(
       harnessIds.map(async (h) => {
         const desired = buildDesiredStateForHarness(registry, h);
-        const plan = await adapters[h]!.planSync(desired);
-        return [h, plan] as const;
+        return [h, await planHarnessWithDrift(adapters[h]!, desired, driftBaseline.harnesses[h])] as const;
       })
     );
-    return Object.fromEntries(entries) as Record<HarnessId, SyncPlan>;
+    return {
+      plans: Object.fromEntries(entries.map(([h, r]) => [h, r.plan])),
+      drift: entries.flatMap(([, r]) => r.drift),
+      intents: Object.fromEntries(entries.map(([h, r]) => [h, r.intent])),
+    };
   }
 
   async function computeDetections(): Promise<Record<HarnessId, HarnessDetectionResult>> {
@@ -191,7 +225,7 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
   }
 
   async function buildStatePayload() {
-    const [detections, rawPlans, backups, organizePlan, organizeArchives, oauthEntries] =
+    const [detections, { plans: rawPlans, drift }, backups, organizePlan, organizeArchives, oauthEntries] =
       await Promise.all([
         computeDetections(),
         computeAllPlans(),
@@ -220,6 +254,7 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
       detections,
       plans,
       pendingChangesCount,
+      drift,
       backups: backups.slice(0, 20),
       organizePlan,
       organizeArchives: organizeArchives.slice(0, 10),
@@ -607,23 +642,83 @@ export async function createHarnessHubApp(options: CreateAppOptions = {}): Promi
   );
 
   app.get('/api/plan', async () => {
-    const plans = sanitizePlansForApi(await computeAllPlans());
-    return { plans };
+    const { plans, drift } = await computeAllPlans();
+    return { plans: sanitizePlansForApi(plans), drift };
   });
 
   app.post('/api/apply', async () => {
-    const rawPlans = await computeAllPlans();
+    const { plans: rawPlans, intents } = await computeAllPlans();
     const results = [];
     for (const h of harnessIds) {
       const plan = rawPlans[h];
+      let ok = true;
       if (plan?.hasChanges) {
-        results.push(await adapters[h]!.applySync(plan, paths.backupsDir));
+        const result = await adapters[h]!.applySync(plan, paths.backupsDir);
+        results.push(result);
+        ok = result.errors.length === 0;
+      }
+      // What was just applied is now the Hub's baseline; later differences are external changes.
+      if (ok && driftBaseline.harnesses[h]) {
+        driftBaseline.harnesses[h] = {
+          ...driftBaseline.harnesses[h]!,
+          intent: intents[h]!,
+          updatedAt: new Date().toISOString(),
+        };
       }
     }
+    await saveDriftBaseline(paths.hubDir, driftBaseline);
     registry.lastApplyAt = new Date().toISOString();
     await saveRegistry(paths.registryPath, registry);
     const state = await buildStatePayload();
     return { results, ...state };
+  });
+
+  // Resolve one external change: keep what is on disk ('accept') or restore the Hub's version ('revert').
+  app.post('/api/drift/resolve', async (request, reply) => {
+    const parsed = DriftResolveSchema.safeParse(request.body);
+    if (!parsed.success) {
+      reply.code(400);
+      return { error: parsed.error.message };
+    }
+    const { harnessId, key, action } = parsed.data;
+    const adapter = adapters[harnessId];
+    if (!adapter) {
+      reply.code(404);
+      return { error: `Unknown harness '${harnessId}'` };
+    }
+    const desired = buildDesiredStateForHarness(registry, harnessId);
+    const current = await planHarnessWithDrift(adapter, desired, driftBaseline.harnesses[harnessId]);
+    if (!current.drift.some((d) => d.key === key)) {
+      reply.code(409);
+      return { error: `'${key}' in ${harnessId} is not an external change (it may already be resolved)` };
+    }
+
+    let result;
+    if (action === 'accept') {
+      const accepted = await acceptDrift({
+        registry,
+        adapter,
+        key,
+        entry: driftBaseline.harnesses[harnessId],
+      });
+      driftBaseline.harnesses[harnessId] = accepted.entry;
+      if (accepted.registryChanged) await saveRegistry(paths.registryPath, registry);
+    } else {
+      const single = await planHarnessWithDrift(adapter, desired, driftBaseline.harnesses[harnessId], {
+        only: key,
+      });
+      result = await adapter.applySync(single.plan, paths.backupsDir);
+      if (result.errors.length > 0) {
+        reply.code(500);
+        return { error: result.errors.join('; ') };
+      }
+      const entry = driftBaseline.harnesses[harnessId]!;
+      delete entry.pins[key];
+      entry.updatedAt = new Date().toISOString();
+    }
+    await saveDriftBaseline(paths.hubDir, driftBaseline);
+    const state = await buildStatePayload();
+    return { result, ...state };
   });
 
   app.get('/api/backups', async () => {

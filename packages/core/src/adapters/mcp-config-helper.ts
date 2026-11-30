@@ -179,8 +179,12 @@ export function computeMcpConfigActions<TConfigEntry>(options: {
     options.availableEnvVars ?? new Set(Object.keys(process.env).filter((k) => process.env[k] !== undefined));
   const desiredEntries = new Map<string, TConfigEntry>();
   const warnings: string[] = [];
+  const held = new Set(
+    (options.desired.heldKeys ?? []).filter((k) => k.startsWith('mcp:')).map((k) => k.slice(4))
+  );
 
   for (const item of options.desired.mcps) {
+    if (held.has(item.id)) continue;
     const effective = resolveEffectiveMcp(item.item, options.desired.harnessId);
     const diag = inspectDirectMcpSecrets(
       effective,
@@ -200,7 +204,7 @@ export function computeMcpConfigActions<TConfigEntry>(options: {
       desiredEntries.set(item.id, options.buildEntry(item));
     }
   }
-  if (options.desired.gatewayEntry) {
+  if (options.desired.gatewayEntry && !held.has(options.desired.gatewayEntry.id)) {
     desiredEntries.set(
       options.desired.gatewayEntry.id,
       options.buildGatewayEntry(options.desired.gatewayEntry)
@@ -216,6 +220,7 @@ export function computeMcpConfigActions<TConfigEntry>(options: {
   for (const [id, nextEntry] of desiredEntries) {
     if (!currentKeySet.has(id) || !options.isSameEntry(id, nextEntry)) {
       actions.push({
+        itemKey: `mcp:${id}`,
         kind: 'mcp_upsert',
         target: options.configPath,
         summary: `${currentKeySet.has(id) ? 'Update' : 'Add'} MCP '${id}'`,
@@ -226,11 +231,12 @@ export function computeMcpConfigActions<TConfigEntry>(options: {
 
   const removeKeys = new Set<string>();
   for (const existingKey of options.currentKeys) {
-    if (desiredEntries.has(existingKey)) continue;
+    if (desiredEntries.has(existingKey) || held.has(existingKey)) continue;
     if (managedSet.has(existingKey) || disabledSet.has(existingKey)) {
       removeKeys.add(existingKey);
       nextManagedSet.delete(existingKey);
       actions.push({
+        itemKey: `mcp:${existingKey}`,
         kind: 'mcp_remove',
         target: options.configPath,
         summary: `Remove MCP '${existingKey}'`,
@@ -239,7 +245,7 @@ export function computeMcpConfigActions<TConfigEntry>(options: {
   }
 
   for (const managedKey of managedSet) {
-    if (!desiredEntries.has(managedKey) && !currentKeySet.has(managedKey)) {
+    if (!desiredEntries.has(managedKey) && !currentKeySet.has(managedKey) && !held.has(managedKey)) {
       nextManagedSet.delete(managedKey);
     }
   }

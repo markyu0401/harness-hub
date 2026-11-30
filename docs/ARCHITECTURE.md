@@ -93,6 +93,13 @@ Key safety invariants for every adapter:
 4. **Concurrent-Writer Safety**: If the config file changed between plan and apply (Claude Code rewrites `~/.claude.json` while running), the same desired state is re-applied on top of the fresh file instead of writing a stale snapshot.
 5. **No Decision, No Change**: A harness with no recorded allocation for an MCP leaves that entry on disk untouched.
 
+### 2.3.1 Pending Changes vs External Changes (`packages/core/src/drift`)
+Every plan action carries an `itemKey` (`skill:<id>` / `mcp:<id>`). Per harness, `~/.harness-hub/drift-baseline.json` stores a fingerprint of the Hub's intent for each item at the last apply. When a plan is computed:
+- intent differs from the baseline → **pending change** (the user edited the registry) → part of Apply Changes;
+- intent unchanged but disk differs → **external change (drift)** → held as-is on disk (`HarnessDesiredState.heldKeys`) and listed separately.
+
+Drift is resolved per item via `POST /api/drift/resolve`: `revert` applies only that item (backup first); `accept` updates the registry from the on-disk entry (MCP allocation, per-harness override and tool filter; skill unassigned when its link was removed) and pins anything still different to its current disk fingerprint until disk or intent changes again. A harness seen for the first time is bootstrapped so that only differences in Hub-managed items (manifest) count as drift; on a fresh install everything is a pending change.
+
 ### 2.4 Dual-Channel Skill Distribution (Hidden from End User)
 Because current builds of Codex, OpenCode, Hermes, and Antigravity do **not** implement `MCP 2026-07-28` (`skills/list`) — see [ADR-001](adr/001-dual-channel-skill-distribution-and-mcp-compatibility.md) — HarnessHub transparently combines two proven mechanisms:
 1. **Native Sync (Assigned Skills)**: Any skill toggled ON for a harness is synced into that harness's native `skills/` directory so native progressive loading and trigger matching work at 100% fidelity.

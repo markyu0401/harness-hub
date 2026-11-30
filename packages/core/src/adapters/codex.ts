@@ -124,4 +124,19 @@ export const codexDialect: McpDialectImpl = {
   buildEntry: buildCodexEntry,
   buildGatewayEntry: (url) => ({ url }),
   readEntry: readCodexEntry,
+  // Keep fields such as `startup_timeout_sec` that HarnessHub does not model.
+  ownedKeys: () => [
+    'url',
+    'http_headers',
+    'env_http_headers',
+    'bearer_token_env_var',
+    'command',
+    'args',
+    'env',
+    'env_vars',
+    'tool_timeout_sec',
+    'enabled',
+    'enabled_tools',
+    'disabled_tools',
+  ],
 };

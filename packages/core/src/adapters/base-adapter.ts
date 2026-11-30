@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { HarnessDescriptor, ResolvedHarness } from '../harnesses/descriptor.js';
@@ -5,7 +6,7 @@ import { expandHome } from '../harnesses/loader.js';
 import type { ApplyResult, SyncAction, SyncPlan, VerificationResult } from '../types.js';
 import { verifyHarnessStatic } from '../verifier/verify.js';
 import { parseMcpConfig } from './config-format.js';
-import type { DialectContext, McpDialectImpl } from './dialect.js';
+import type { DialectContext, McpDialectImpl, RawDiscoveredMcp } from './dialect.js';
 import { getDialect } from './dialects.js';
 import {
   createBackupSnapshot,
@@ -225,7 +226,10 @@ export class DescriptorHarnessAdapter implements HarnessAdapter {
 
   async planSync(desired: HarnessDesiredState): Promise<ExtendedSyncPlan> {
     const manifest = await readManifest(this.skillsDir);
-    const symlinkPlan = await planSkillSymlinks(this.skillsDir, desired.skills, manifest);
+    const heldSkillIds = new Set(
+      (desired.heldKeys ?? []).filter((k) => k.startsWith('skill:')).map((k) => k.slice(6))
+    );
+    const symlinkPlan = await planSkillSymlinks(this.skillsDir, desired.skills, manifest, heldSkillIds);
 
     const currentConfigText = await readIfExists(this.configPath);
     const availableEnvVars = await this.collectAvailableEnvVars();
@@ -354,6 +358,56 @@ export class DescriptorHarnessAdapter implements HarnessAdapter {
     });
   }
 
+  intentFingerprints(desired: HarnessDesiredState): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const s of desired.skills) out[`skill:${s.id}`] = fingerprint({ link: s.canonicalPath });
+    for (const e of desired.mcps) out[`mcp:${e.id}`] = fingerprint(this.dialect.buildEntry(e, this.ctx));
+    if (desired.gatewayEntry) {
+      out[`mcp:${desired.gatewayEntry.id}`] = fingerprint(
+        this.dialect.buildGatewayEntry(desired.gatewayEntry.url, this.ctx)
+      );
+    }
+    return out;
+  }
+
+  async diskFingerprints(keys: string[]): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    let servers: Record<string, unknown> | undefined;
+    for (const key of keys) {
+      if (key.startsWith('skill:')) {
+        const linkPath = path.join(this.skillsDir, key.slice(6));
+        try {
+          const st = await fs.lstat(linkPath);
+          out[key] = st.isSymbolicLink()
+            ? fingerprint({ link: await fs.realpath(linkPath).catch(() => fs.readlink(linkPath)) })
+            : 'unmanaged';
+        } catch {
+          out[key] = 'absent';
+        }
+      } else if (key.startsWith('mcp:')) {
+        servers ??= await this.readDiskServers();
+        const entry = servers[key.slice(4)];
+        out[key] = entry === undefined ? 'absent' : fingerprint(entry);
+      }
+    }
+    return out;
+  }
+
+  async readDiskMcp(id: string): Promise<RawDiscoveredMcp | undefined> {
+    const entry = (await this.readDiskServers())[id];
+    if (!isPlainObject(entry)) return undefined;
+    return this.dialect.readEntry(id, entry, this.ctx) ?? undefined;
+  }
+
+  private async readDiskServers(): Promise<Record<string, unknown>> {
+    try {
+      const text = await readIfExists(this.configPath);
+      return parseMcpConfig(this.descriptor.mcp.format, this.descriptor.mcp.keyPath, text).servers();
+    } catch {
+      return {};
+    }
+  }
+
   private async collectAvailableEnvVars(): Promise<Set<string>> {
     const keys = new Set<string>();
     for (const [k, v] of Object.entries(process.env)) {
@@ -373,6 +427,22 @@ export class DescriptorHarnessAdapter implements HarnessAdapter {
     }
     return keys;
   }
+}
+
+/** Order-independent content hash (object keys sorted) so equal entries always match. */
+function fingerprint(value: unknown): string {
+  const canon = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(canon)
+      : isPlainObject(v)
+        ? Object.fromEntries(
+            Object.keys(v)
+              .filter((k) => v[k] !== undefined)
+              .sort()
+              .map((k) => [k, canon(v[k])])
+          )
+        : v;
+  return crypto.createHash('sha256').update(JSON.stringify(canon(value))).digest('hex').slice(0, 16);
 }
 
 async function readIfExists(p: string): Promise<string | undefined> {
