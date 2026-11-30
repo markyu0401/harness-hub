@@ -34,6 +34,7 @@ import {
   ApplyConfirmModal,
   BackupHistoryDrawer,
   ConflictResolverModal,
+  DriftModal,
   HarnessDetailDrawer,
   McpInspectorDrawer,
   OrganizeModal,
@@ -44,6 +45,7 @@ import { PasscodeLockScreen, SettingsModal } from './components/SettingsModal';
 import {
   HARNESS_META,
   syncHarnessMeta,
+  type DriftItem,
   type HarnessId,
   type HubStatePayload,
   type SkillItem,
@@ -76,6 +78,7 @@ export function App() {
   const [inspectedHarness, setInspectedHarness] = useState<HarnessId | null>(null);
   const [showApplyModal, setShowApplyModal] = useState(false);
   const [showBackups, setShowBackups] = useState(false);
+  const [showDrift, setShowDrift] = useState(false);
   const [showAddMcp, setShowAddMcp] = useState(false);
   const [showConflicts, setShowConflicts] = useState(false);
   const [showOrganize, setShowOrganize] = useState(false);
@@ -208,6 +211,20 @@ export function App() {
       setState(next);
       setShowApplyModal(false);
       showNotice('ok', 'Applied changes with automatic backup!');
+    } catch (err) {
+      showNotice('err', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResolveDrift = async (item: DriftItem, action: 'accept' | 'revert') => {
+    setBusy(true);
+    try {
+      const next = await api.resolveDrift(item.harnessId, item.key, action);
+      setState(next);
+      if ((next.drift?.length ?? 0) === 0) setShowDrift(false);
+      showNotice('ok', action === 'accept' ? `Kept current ${item.id}` : `Restored HarnessHub's ${item.id}`);
     } catch (err) {
       showNotice('err', err instanceof Error ? err.message : String(err));
     } finally {
@@ -468,6 +485,21 @@ export function App() {
               <History className="h-3.5 w-3.5" />
               History
             </button>
+
+            {(state?.drift?.length ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowDrift(true)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                  dark
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                    : 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                }`}
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+                External Changes ({state!.drift!.length})
+              </button>
+            )}
 
             <button
               type="button"
@@ -976,6 +1008,16 @@ export function App() {
           dark={dark}
           onConfirm={handleApply}
           onClose={() => setShowApplyModal(false)}
+        />
+      )}
+
+      {showDrift && state && (
+        <DriftModal
+          drift={state.drift ?? []}
+          busy={busy}
+          dark={dark}
+          onResolve={(item, action) => void handleResolveDrift(item, action)}
+          onClose={() => setShowDrift(false)}
         />
       )}
 

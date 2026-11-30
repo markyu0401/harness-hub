@@ -5,9 +5,11 @@ All notable changes to HarnessHub are documented in this file.
 ## [0.1.0-rc] - Unreleased (Preparing v0.1.0)
 
 ### Added
+- **External Changes (drift)**: Changes made outside HarnessHub to items it manages (an installer repointing a skill link, a hand-edited MCP entry) are listed under **External Changes** instead of being counted in Apply Changes, so Apply only ever applies your own edits and never silently reverts someone else's. Each one can be kept (the registry takes the on-disk version, or the item is pinned when the registry cannot express it) or restored to HarnessHub's version on its own, with a backup. Baseline per harness in `~/.harness-hub/drift-baseline.json`; `POST /api/drift/resolve`.
 - **Declarative Harness Descriptors & Claude Code Support**: Harnesses are now data (`HarnessDescriptor`) driven by one generic adapter; add a harness with a YAML file in `~/.harness-hub/harnesses/` and no code. Ships Claude Code (`~/.claude.json` + `~/.claude/skills`, `/mcp/claude`, `claude mcp list` live probe). New harnesses are scanned automatically on service start.
 
 ### Fixed
+- Codex, OpenCode and Hermes entries keep fields HarnessHub does not model (e.g. Hermes `connect_timeout`, Codex `startup_timeout_sec`) when HarnessHub rewrites them, and such fields alone no longer count as a pending change.
 - Cross-harness MCP merge no longer lets one harness inherit another's per-harness `env` / `args` / `headers`, transport (stdio vs URL) or tool filters on sync (e.g. `HINDSIGHT_MCP_HARNESS` or a Hermes `tools.include` leaking into Codex).
 - A harness with no recorded allocation for an MCP no longer plans to remove that MCP from its config.
 - Skills a harness already ships in a nested folder (Hermes categories, Claude plugin-synced skills) are no longer linked a second time at the top level.

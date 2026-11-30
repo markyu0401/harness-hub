@@ -9,3 +9,4 @@ export * from './adapters/index.js';
 export * from './organizer/organize.js';
 export * from './service/service-manager.js';
 export * from './verifier/verify.js';
+export * from './drift/drift.js';

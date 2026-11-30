@@ -175,6 +175,8 @@ export interface SyncAction {
   target: string;
   summary: string;
   details?: string;
+  /** The harness item this action changes: `skill:<id>` or `mcp:<id>`. */
+  itemKey?: string;
 }
 
 export interface SyncPlan {

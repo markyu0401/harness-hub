@@ -114,6 +114,11 @@ export const api = {
       body: JSON.stringify({ resolvedPath }),
     }),
   apply: () => request<HubStatePayload>('/api/apply', { method: 'POST', body: '{}' }),
+  resolveDrift: (harnessId: HarnessId, key: string, action: 'accept' | 'revert') =>
+    request<HubStatePayload>('/api/drift/resolve', {
+      method: 'POST',
+      body: JSON.stringify({ harnessId, key, action }),
+    }),
   rollback: (snapshotId: string) =>
     request<HubStatePayload>(`/api/rollback/${encodeURIComponent(snapshotId)}`, {
       method: 'POST',

@@ -78,4 +78,6 @@ export const hermesDialect: McpDialectImpl = {
   buildEntry: buildHermesEntry,
   buildGatewayEntry: (url) => ({ url, enabled: true }),
   readEntry: readHermesEntry,
+  // Keep fields Hermes understands but HarnessHub does not model (e.g. `connect_timeout`).
+  ownedKeys: () => ['url', 'timeout', 'auth', 'headers', 'transport', 'command', 'args', 'env', 'enabled', 'tools'],
 };

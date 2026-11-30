@@ -149,6 +149,16 @@ export interface SyncAction {
   target: string;
   summary: string;
   details?: string;
+  itemKey?: string;
+}
+
+/** A Hub-managed item that something outside the Hub changed since the last apply. */
+export interface DriftItem {
+  harnessId: HarnessId;
+  key: string;
+  kind: 'skill' | 'mcp';
+  id: string;
+  actions: SyncAction[];
 }
 
 export interface SyncPlan {
@@ -269,6 +279,7 @@ export interface HubStatePayload {
   detections: Record<HarnessId, HarnessDetectionResult>;
   plans: Record<HarnessId, SyncPlan>;
   pendingChangesCount: number;
+  drift?: DriftItem[];
   backups: BackupSnapshot[];
   organizePlan?: OrganizePlan;
   organizeArchives?: OrganizeArchiveRecord[];

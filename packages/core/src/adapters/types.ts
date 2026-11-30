@@ -1,4 +1,5 @@
 import path from 'node:path';
+import type { RawDiscoveredMcp } from './dialect.js';
 import type {
   ApplyResult,
   HarnessId,
@@ -42,6 +43,11 @@ export interface HarnessDesiredState {
     id: string;
     url: string;
   };
+  /**
+   * Item keys (`skill:<id>` / `mcp:<id>`) to leave exactly as they are on disk: no action is
+   * planned for them and their manifest ownership does not change.
+   */
+  heldKeys?: string[];
 }
 
 export interface HarnessAdapter {
@@ -54,6 +60,12 @@ export interface HarnessAdapter {
   planSync(desired: HarnessDesiredState): Promise<SyncPlan>;
   applySync(plan: SyncPlan, backupDir: string): Promise<ApplyResult>;
   verifyLive(): Promise<VerificationResult>;
+  /** Fingerprint of what the Hub wants for each item (`skill:<id>` / `mcp:<id>`); absent = nothing. */
+  intentFingerprints(desired: HarnessDesiredState): Record<string, string>;
+  /** Fingerprint of what is on disk right now for each given item key ('absent' when missing). */
+  diskFingerprints(keys: string[]): Promise<Record<string, string>>;
+  /** The on-disk MCP entry for `id`, parsed in this harness's dialect (undefined when absent). */
+  readDiskMcp(id: string): Promise<RawDiscoveredMcp | undefined>;
 }
 
 export function buildDesiredStateForHarness(

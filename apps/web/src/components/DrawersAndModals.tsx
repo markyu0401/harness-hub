@@ -15,6 +15,7 @@ import React, { useState } from 'react';
 import {
   HARNESS_META,
   type BackupSnapshot,
+  type DriftItem,
   type HarnessId,
   type HermesOAuthTokenStatus,
   type HubStatePayload,
@@ -802,6 +803,12 @@ export const ApplyConfirmModal: React.FC<{
           <p className={mutedText}>
             A timestamped backup snapshot will be saved automatically before updating any harness configuration.
           </p>
+          {(state.drift?.length ?? 0) > 0 && (
+            <p className={dark ? 'text-amber-300' : 'text-amber-800'}>
+              {state.drift!.length} external change(s) are not included and stay as they are. Review them under
+              External Changes.
+            </p>
+          )}
           {HARNESS_META.map((h) => {
             const plan = state.plans[h.id];
             if (!plan || (plan.actions.length === 0 && plan.warnings.length === 0)) return null;
@@ -853,6 +860,98 @@ export const ApplyConfirmModal: React.FC<{
           >
             {applying ? 'Applying...' : `Apply ${state.pendingChangesCount} Change(s)`}
           </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const DriftModal: React.FC<{
+  drift: DriftItem[];
+  busy: boolean;
+  dark: boolean;
+  onResolve: (item: DriftItem, action: 'accept' | 'revert') => void;
+  onClose: () => void;
+}> = ({ drift, busy, dark, onResolve, onClose }) => {
+  const borderClass = dark ? 'border-zinc-800' : 'border-zinc-200';
+  const mutedText = dark ? 'text-zinc-400' : 'text-zinc-600';
+  const harnesses = HARNESS_META.filter((h) => drift.some((d) => d.harnessId === h.id));
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+      <div
+        className={`w-full max-w-2xl rounded-2xl border shadow-2xl ${
+          dark ? 'border-zinc-800 bg-zinc-950 text-zinc-100' : 'border-zinc-200 bg-white text-zinc-900'
+        }`}
+      >
+        <div className={`flex items-center justify-between border-b px-5 py-4 ${borderClass}`}>
+          <div className="flex items-center gap-2">
+            <AlertTriangle className={`h-4 w-4 ${dark ? 'text-amber-400' : 'text-amber-600'}`} />
+            <h2 className="text-base font-semibold">External Changes</h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className={`rounded-lg p-1 ${dark ? 'hover:bg-zinc-800' : 'hover:bg-zinc-100'}`}
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="max-h-[28rem] space-y-3 overflow-y-auto p-5 text-xs">
+          <p className={mutedText}>
+            These items were changed outside HarnessHub (an installer, the harness itself, or a manual edit) since
+            the last Apply. Apply Changes never touches them. Keep the current version to make it HarnessHub&apos;s
+            record, or restore HarnessHub&apos;s version (a backup is saved first).
+          </p>
+          {drift.length === 0 && <p className={mutedText}>No external changes.</p>}
+          {harnesses.map((h) => (
+            <div
+              key={h.id}
+              className={`rounded-xl border p-3 ${dark ? 'border-zinc-800 bg-zinc-900/60' : 'border-zinc-200 bg-zinc-50'}`}
+            >
+              <div className="mb-2 font-semibold">{h.name}</div>
+              <ul className="space-y-2">
+                {drift
+                  .filter((d) => d.harnessId === h.id)
+                  .map((d) => (
+                    <li key={d.key} className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-medium">
+                          {d.kind === 'skill' ? 'Skill' : 'MCP'} <span className="font-mono">{d.id}</span>
+                        </div>
+                        <div className={`truncate ${mutedText}`} title={d.actions.map((a) => a.details ?? a.summary).join('\n')}>
+                          Restoring would: {d.actions.map((a) => a.summary).join('; ')}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => onResolve(d, 'accept')}
+                          className={`rounded-md border px-2 py-1 text-[11px] font-medium disabled:opacity-50 ${
+                            dark ? 'border-zinc-700 text-zinc-200 hover:bg-zinc-800' : 'border-zinc-300 text-zinc-700 hover:bg-zinc-100'
+                          }`}
+                        >
+                          Keep current
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => onResolve(d, 'revert')}
+                          className={`rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-50 ${
+                            dark
+                              ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                              : 'bg-amber-100 text-amber-800 hover:bg-amber-200'
+                          }`}
+                        >
+                          Restore Hub version
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          ))}
         </div>
       </div>
     </div>
